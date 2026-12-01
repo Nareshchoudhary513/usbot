@@ -1,0 +1,5 @@
+Telethon>=1.34,<2
+numpy>=1.24
+Pillow>=10
+playwright>=1.40
+python-dotenv>=1.0

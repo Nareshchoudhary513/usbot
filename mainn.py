@@ -1,0 +1,1241 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+import asyncio
+import json
+import unicodedata
+import re
+import os
+from pathlib import Path
+import numpy as np
+from dotenv import load_dotenv
+from urllib.parse import urlparse, parse_qs
+from telethon import TelegramClient, events
+from telethon.errors import FloodWaitError, BotResponseTimeoutError
+from telethon.extensions import markdown as tg_markdown
+from telethon.tl.types import MessageEntityBlockquote
+from PIL import Image
+from playwright.async_api import async_playwright
+
+
+# ─────────────────────────────────────────────
+#  CONFIG
+# ─────────────────────────────────────────────
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+
+def _required_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ValueError(f"Missing required environment variable: {name}")
+    return value
+
+
+def _env_int(name: str) -> int:
+    value = _required_env(name)
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+
+
+def _env_int_list(name: str) -> list[int]:
+    values = _required_env(name).split(",")
+    try:
+        parsed = [int(value.strip()) for value in values if value.strip()]
+    except ValueError as exc:
+        raise ValueError(f"{name} must be comma-separated integers") from exc
+    if not parsed:
+        raise ValueError(f"{name} must contain at least one channel ID")
+    return parsed
+
+
+def _load_renamers() -> list[dict]:
+    try:
+        entries = json.loads(_required_env("RENAMERS"))
+    except json.JSONDecodeError as exc:
+        raise ValueError("RENAMERS must be a JSON array") from exc
+
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("RENAMERS must contain at least one renamer")
+
+    renamers = []
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict) or not isinstance(entry.get("bot"), str):
+            raise ValueError(f"RENAMERS entry {index} must have a bot name")
+        try:
+            output_ch = int(entry["output_ch"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"RENAMERS entry {index} must have an integer output_ch") from exc
+        renamers.append({"bot": entry["bot"].strip().lstrip("@"), "output_ch": output_ch})
+
+    if any(not entry["bot"] for entry in renamers):
+        raise ValueError("RENAMERS bot names cannot be empty")
+    return renamers
+
+
+def _configured_path(name: str, default: str) -> str:
+    path = Path(os.getenv(name, default).strip() or default).expanduser()
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    return str(path)
+
+
+api_id = _env_int("API_ID")
+api_hash = _required_env("API_HASH")
+source_channels = _env_int_list("SOURCE_CHANNELS")
+destination_channel = _env_int("DESTINATION_CHANNEL")
+file_group = _env_int("FILE_GROUP")
+staging_channel = _env_int("STAGING_CHANNEL")
+log_channel = _env_int("LOG_CHANNEL")
+
+bypass_bot = _required_env("BYPASS_BOT").lstrip("@")
+storage_bot = _required_env("STORAGE_BOT").lstrip("@")
+RENAMERS = _load_renamers()
+
+LOGO_WHITE_PATH = _configured_path("LOGO_WHITE_PATH", "logoblack.jpeg")
+LOGO_BLACK_PATH = _configured_path("LOGO_BLACK_PATH", "logowhite.jpeg")
+SESSION_PATH = _configured_path("SESSION_PATH", "session")
+LOGO_SIZE_RATIO = 0.45
+LOGO_PADDING    = 20
+
+# ─── FILE COLLECTION (event-driven) ───────────
+FILE_POLL_INTERVAL = 5
+FILE_WAIT_TIMEOUT  = 60
+RENAMER_TIMEOUT    = 7200
+HOW_TO_LINK        = os.getenv("HOW_TO_LINK", "https://t.me/howtoopenlinkslucifer/29").strip()
+
+# ─── LINE MARKERS TO IGNORE ───────────────────
+SKIP_LINE_MARKERS = ["simple video", "sample video", "how to download", "click here"]
+
+# ─── BYPASS RETRY CONFIG ──────────────────────
+BYPASS_TIMEOUT     = 120
+BYPASS_MAX_RETRIES = 2
+BYPASS_RETRY_WAIT  = 5
+
+# ─── STORAGE BOT WAIT CONFIG (event-driven) ───
+STORAGE_ACK_TIMEOUT  = 20
+STORAGE_LINK_TIMEOUT = 45
+GENLINK_LINK_TIMEOUT = 150
+GENLINK_BUTTON_TEXT  = "GENERATE LINK"
+# ─────────────────────────────────────────────
+
+client           = TelegramClient(SESSION_PATH, api_id, api_hash)
+processed        = set()
+renamer_events   = [asyncio.Event() for _ in RENAMERS]
+file_group_lock  = asyncio.Lock()
+
+bypass_pending: dict[str, asyncio.Future] = {}
+
+renamer_busy = [False for _ in RENAMERS]
+renamer_lock = asyncio.Lock()
+
+bypass_bot_lock  = asyncio.Lock()
+file_bot_lock    = asyncio.Lock()
+storage_bot_lock = asyncio.Lock()
+post_semaphore   = asyncio.Semaphore(2)
+
+INTER_SEND_DELAY = 1.5
+
+storage_bot_queue: asyncio.Queue = asyncio.Queue()
+
+
+async def get_free_renamer_idx() -> int:
+    while True:
+        async with renamer_lock:
+            for i, busy in enumerate(renamer_busy):
+                if not busy:
+                    renamer_busy[i] = True
+                    print(f"🟢 Renamer #{i+1} acquired")
+                    return i
+        await asyncio.sleep(1)
+
+
+def release_renamer(idx: int):
+    renamer_busy[idx] = False
+    print(f"🔓 Renamer #{idx+1} released")
+
+
+# ══════════════════════════════════════════════
+#  FLOOD-SAFE SEND/FORWARD WRAPPERS
+# ══════════════════════════════════════════════
+async def safe_send_message(entity, text, max_retries: int = 3, **kwargs):
+    await asyncio.sleep(INTER_SEND_DELAY)
+    for attempt in range(1, max_retries + 1):
+        try:
+            return await client.send_message(entity, text, **kwargs)
+        except FloodWaitError as e:
+            wait_s = e.seconds + 2
+            print(f"  🚦 FloodWait on send_message (attempt {attempt}/{max_retries}) "
+                  f"— Telegram ne {e.seconds}s maanga, {wait_s}s wait kar raha hoon...")
+            await asyncio.sleep(wait_s)
+    return await client.send_message(entity, text, **kwargs)
+
+
+async def safe_forward_messages(entity, messages, from_peer, max_retries: int = 3, **kwargs):
+    await asyncio.sleep(INTER_SEND_DELAY)
+    for attempt in range(1, max_retries + 1):
+        try:
+            return await client.forward_messages(entity, messages, from_peer, **kwargs)
+        except FloodWaitError as e:
+            wait_s = e.seconds + 2
+            print(f"  🚦 FloodWait on forward_messages (attempt {attempt}/{max_retries}) "
+                  f"— Telegram ne {e.seconds}s maanga, {wait_s}s wait kar raha hoon...")
+            await asyncio.sleep(wait_s)
+    return await client.forward_messages(entity, messages, from_peer, **kwargs)
+
+
+async def safe_send_file(entity, max_retries: int = 3, **kwargs):
+    await asyncio.sleep(INTER_SEND_DELAY)
+    for attempt in range(1, max_retries + 1):
+        try:
+            return await client.send_file(entity, **kwargs)
+        except FloodWaitError as e:
+            wait_s = e.seconds + 2
+            print(f"  🚦 FloodWait on send_file (attempt {attempt}/{max_retries}) "
+                  f"— Telegram ne {e.seconds}s maanga, {wait_s}s wait kar raha hoon...")
+            await asyncio.sleep(wait_s)
+    return await client.send_file(entity, **kwargs)
+
+
+def _drain_queue(q: asyncio.Queue):
+    while not q.empty():
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+
+
+# ══════════════════════════════════════════════
+#  BYPASS WATCHER
+# ══════════════════════════════════════════════
+@client.on(events.NewMessage(chats=bypass_bot))
+async def bypass_watcher(event):
+    msg = event.message.text or ""
+    match = re.search(
+        r'Bypassed\s+link\s*[:\-]?\s*[✅\*\s]*(https://[^\s\*\n]+)',
+        msg,
+        re.IGNORECASE,
+    )
+    if not match:
+        return
+
+    bypassed_url = match.group(1).strip().rstrip(")")
+    print(f"⚡ bypass_watcher: URL pakda → {bypassed_url}")
+
+    for original_link, fut in list(bypass_pending.items()):
+        if not fut.done():
+            fut.set_result(bypassed_url)
+            print(f"  ✅ Future resolved for: {original_link[:60]}")
+
+
+# ══════════════════════════════════════════════
+#  STORAGE BOT WATCHER
+# ══════════════════════════════════════════════
+@client.on(events.NewMessage(chats=storage_bot, incoming=True))
+async def storage_bot_watcher(event):
+    await storage_bot_queue.put(event.message)
+
+
+@client.on(events.MessageEdited(chats=storage_bot, incoming=True))
+async def storage_bot_edit_watcher(event):
+    await storage_bot_queue.put(event.message)
+
+
+async def wait_for_storage_message(timeout: float = STORAGE_ACK_TIMEOUT):
+    try:
+        return await asyncio.wait_for(storage_bot_queue.get(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return None
+
+
+async def wait_for_storage_link(timeout: float = STORAGE_LINK_TIMEOUT, label: str = "") -> str | None:
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return None
+        msg = await wait_for_storage_message(timeout=remaining)
+        if msg is None:
+            return None
+        preview = (msg.text or "").strip().replace("\n", " ")[:80]
+        if not preview and msg.media:
+            preview = f"<media: {type(msg.media).__name__}>"
+        print(f"    👀 {label}storage_bot msg: {preview!r}")
+        if msg.text:
+            match = re.search(r'https?://[^\s]+', msg.text)
+            if match:
+                url = match.group(0).rstrip(').,~]>"\'')
+                return url
+
+
+_SMALLCAPS = {
+    'ɪ': 'i', 'ı': 'i', 'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e',
+    'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm',
+    'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ǫ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't',
+    'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z',
+}
+
+
+def _norm_btn_text(t: str) -> str:
+    t = unicodedata.normalize("NFKD", t or "").lower()
+    t = "".join(_SMALLCAPS.get(c, c) for c in t)
+    return "".join(c for c in t if c.isascii() and c.isalpha())
+
+
+async def click_storage_button(button_text: str, timeout: float = 30, label: str = "",
+                               fallback_first: bool = False) -> bool:
+    target = _norm_btn_text(button_text)
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        msg = await wait_for_storage_message(timeout=remaining)
+        if msg is None:
+            return False
+
+        preview = (msg.text or "").strip().replace("\n", " ")[:80]
+        print(f"    👀 {label}storage_bot msg: {preview!r} | buttons: {bool(msg.buttons)}")
+
+        if not msg.buttons:
+            continue
+
+        all_btns = [btn for row in msg.buttons for btn in row]
+        print(f"    🔘 {label}buttons seen: {[b.text for b in all_btns]!r}")
+
+        chosen = next((b for b in all_btns if target in _norm_btn_text(b.text)), None)
+        if chosen is None and fallback_first:
+            chosen = all_btns[0]
+            print(f"    ⚠️ Text match nahi hua — pehla button try kar raha hoon: {chosen.text!r}")
+        if chosen is None:
+            continue
+
+        try:
+            await asyncio.sleep(1)
+            await chosen.click()
+            print(f"    ✅ Button clicked: {chosen.text!r}")
+            return True
+        except BotResponseTimeoutError:
+            print(f"    ✅ Button clicked (bot ne callback answer nahi diya): {chosen.text!r}")
+            return True
+        except Exception as e:
+            print(f"    ❌ Button click error: {e}")
+            return False
+
+
+# ══════════════════════════════════════════════
+#  RENAMER WATCHER
+# ══════════════════════════════════════════════
+async def _handle_renamer_event(event):
+    chat     = await event.get_chat()
+    username = getattr(chat, "username", "") or ""
+    idx = next((i for i, r in enumerate(RENAMERS) if r["bot"].lower() == username.lower()), None)
+    if idx is None:
+        return
+
+    text = event.message.text or ""
+    if re.search(r'task\s*\d*\s*completed', text, re.IGNORECASE):
+        print(f"✅ Renamer #{idx+1} Task Completed!")
+        renamer_events[idx].set()
+
+
+@client.on(events.NewMessage(chats=[r["bot"] for r in RENAMERS], incoming=True))
+async def renamer_watcher(event):
+    await _handle_renamer_event(event)
+
+
+@client.on(events.MessageEdited(chats=[r["bot"] for r in RENAMERS], incoming=True))
+async def renamer_edit_watcher(event):
+    await _handle_renamer_event(event)
+
+
+# ══════════════════════════════════════════════
+#  EXTRACT LINKS
+# ══════════════════════════════════════════════
+def _is_skip_line(line: str) -> bool:
+    low = line.lower()
+    return any(marker in low for marker in SKIP_LINE_MARKERS)
+
+
+def _clean_url(url: str) -> str:
+    out = []
+    for ch in url:
+        if ord(ch) > 0x2000:
+            break
+        out.append(ch)
+    return ''.join(out).rstrip(').,~*\'"')
+
+
+def extract_links(text: str) -> list[tuple[str, str]]:
+    lines = text.splitlines()
+    results: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    for i, line in enumerate(lines):
+        if _is_skip_line(line):
+            continue
+
+        urls = re.findall(r'https?://[^\s\)\]]+', line)
+        if not urls:
+            continue
+
+        url = _clean_url(urls[0])
+        if not url or url in seen:
+            continue
+
+        label = None
+        for j in range(i - 1, max(i - 4, -1), -1):
+            cand = lines[j].strip()
+            if not cand:
+                continue
+            if _is_skip_line(cand):
+                break
+            cand = re.sub(r'https?://\S+', '', cand)
+            cand = re.sub(r'[\[\]\(\)🔰👇*]', '', cand).strip(' :')
+            label = cand if cand else None
+            break
+        if not label:
+            label = f"link_{len(results) + 1}"
+
+        seen.add(url)
+        results.append((label, url))
+
+    print(f"✅ Extracted links: {results}")
+    return results
+
+
+# ══════════════════════════════════════════════
+#  CAPTION EDIT
+# ══════════════════════════════════════════════
+def edit_caption(text: str) -> str:
+    lines = text.splitlines()
+
+    protected_indices = set()
+    for i, line in enumerate(lines):
+        if _is_skip_line(line):
+            continue
+        if re.search(r'https?://[^\s]+', line):
+            protected_indices.add(i)
+            for j in range(i - 1, max(i - 4, -1), -1):
+                if not lines[j].strip():
+                    continue
+                if not _is_skip_line(lines[j]):
+                    protected_indices.add(j)
+                break
+
+    cleaned = []
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+
+        if _is_skip_line(stripped):
+            continue
+
+        if i not in protected_indices and re.search(r'https?://[^\s]+', stripped):
+            continue
+
+        cleaned.append(line)
+
+    while cleaned and not cleaned[-1].strip():
+        cleaned.pop()
+
+    first_line_idx = next((i for i, l in enumerate(cleaned) if l.strip()), None)
+    if first_line_idx is not None:
+        first_line = cleaned[first_line_idx].strip()
+        cleaned[first_line_idx] = f'**{first_line}**'
+        cleaned.insert(first_line_idx + 1, '')
+
+    cleaned.append('')
+    cleaned.append(f'🔗 **HOW TO DOWNLOAD BY LINK:** [CLICK HERE]({HOW_TO_LINK})')
+
+    result = '\n'.join(cleaned)
+    print(f"✅ Caption edited:\n{result}\n")
+    return result
+
+
+# ══════════════════════════════════════════════
+#  BYPASS LINK
+# ══════════════════════════════════════════════
+async def bypass_link(link: str) -> str | None:
+    for attempt in range(1, BYPASS_MAX_RETRIES + 1):
+        print(f"🔄 Bypass attempt #{attempt}/{BYPASS_MAX_RETRIES}: {link}")
+
+        loop = asyncio.get_event_loop()
+        fut  = loop.create_future()
+        bypass_pending[link] = fut
+
+        try:
+            await safe_send_message(bypass_bot, link)
+            print(f"  📨 Link bheja — bot ka wait kar raha hoon (max {BYPASS_TIMEOUT}s)...")
+
+            url = await asyncio.wait_for(
+                asyncio.shield(fut),
+                timeout=BYPASS_TIMEOUT,
+            )
+
+            bypass_pending.pop(link, None)
+            print(f"✅ Bypassed URL (attempt #{attempt}): {url}")
+            return url
+
+        except asyncio.TimeoutError:
+            bypass_pending.pop(link, None)
+            print(f"  ⏰ Attempt #{attempt} timeout ({BYPASS_TIMEOUT}s)")
+
+            if attempt < BYPASS_MAX_RETRIES:
+                print(f"  🔁 {BYPASS_RETRY_WAIT}s baad retry #{attempt + 1}...")
+                await asyncio.sleep(BYPASS_RETRY_WAIT)
+            else:
+                print(f"  ❌ Saare {BYPASS_MAX_RETRIES} attempts khatam: {link}")
+                return None
+
+        except Exception as e:
+            bypass_pending.pop(link, None)
+            print(f"  ❌ Attempt #{attempt} error: {e}")
+
+            if attempt < BYPASS_MAX_RETRIES:
+                print(f"  🔁 {BYPASS_RETRY_WAIT}s baad retry #{attempt + 1}...")
+                await asyncio.sleep(BYPASS_RETRY_WAIT)
+            else:
+                print(f"  ❌ Saare attempts fail: {link}")
+                return None
+
+    return None
+
+
+# ══════════════════════════════════════════════
+#  TG DEEP LINK
+# ══════════════════════════════════════════════
+async def get_tg_deep_link(url: str) -> str | None:
+    if "telegram.me" in url or "t.me" in url:
+        parsed = urlparse(url)
+        path   = parsed.path.strip("/")
+        params = parse_qs(parsed.query)
+        start  = params.get("start", [None])[0]
+        if path and start:
+            tg_url = f"tg://resolve?domain={path}&start={start}"
+            print(f"Direct tg URL: {tg_url}")
+            return tg_url
+
+    tg_link = None
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
+        )
+        page = await context.new_page()
+
+        async def on_request(request):
+            nonlocal tg_link
+            if request.url.startswith("tg://"):
+                tg_link = request.url
+
+        page.on("request", on_request)
+        try:
+            await page.goto(url, timeout=25000, wait_until="domcontentloaded")
+            await asyncio.sleep(4)
+        except Exception as e:
+            print(f"Navigation ended: {e}")
+        await browser.close()
+
+    return tg_link
+
+
+# ══════════════════════════════════════════════
+#  FILE BOT SE FILES COLLECT (event-driven)
+#  + LOG CHANNEL ME COPY (NEW)
+#
+#  Files aate hi pehle log channel me forward hoti hain.
+#  Return value: (log_channel ke messages, log_channel)
+#  isliye renamer ko forward log channel se hota hai
+#  aur file bot ka delete-timer koi issue nahi karta.
+# ══════════════════════════════════════════════
+async def collect_files_from_bot(tg_url: str) -> tuple[list, object] | tuple[None, None]:
+    parsed       = urlparse(tg_url)
+    params       = parse_qs(parsed.query)
+    bot_username = params.get("domain", [None])[0]
+    start_param  = params.get("start",  [None])[0]
+
+    print(f"File Bot: @{bot_username} | Start: {start_param}")
+
+    if not bot_username:
+        print("bot username nahi mila")
+        return None, None
+
+    collected_files: list = []
+    got_message = asyncio.Event()
+
+    async def on_bot_message(event):
+        if event.message.media:
+            collected_files.append(event.message)
+        got_message.set()
+
+    client.add_event_handler(on_bot_message, events.NewMessage(chats=bot_username, incoming=True))
+
+    try:
+        cmd = f"/start {start_param}" if start_param else "/start"
+        await safe_send_message(bot_username, cmd)
+        print("✅ /start bheja — event-driven wait shuru...")
+
+        elapsed = 0
+        while elapsed < FILE_WAIT_TIMEOUT:
+            got_message.clear()
+            try:
+                await asyncio.wait_for(got_message.wait(), timeout=FILE_POLL_INTERVAL)
+                print(f"  📨 Naya message mila — {len(collected_files)} files ab tak")
+                elapsed = 0
+            except asyncio.TimeoutError:
+                elapsed += FILE_POLL_INTERVAL
+                if collected_files:
+                    print(f"✅ {FILE_POLL_INTERVAL}s tak koi naya msg nahi — "
+                          f"{len(collected_files)} files stable maan raha hoon")
+                    break
+    except Exception as e:
+        print(f"❌ collect_files_from_bot error for @{bot_username}: {e}")
+        return None, None
+    finally:
+        client.remove_event_handler(on_bot_message, events.NewMessage(chats=bot_username, incoming=True))
+
+    if not collected_files:
+        print("❌ Koi file nahi mila")
+        return None, None
+
+    print(f"✅ Total {len(collected_files)} files pakdi")
+
+    # ── File bot ka timer delete kare us se pehle: log channel me copy ──
+    log_msgs = []
+    try:
+        sent = await safe_forward_messages(
+            log_channel,
+            collected_files,
+            bot_username,
+            drop_author=True,
+        )
+        if not isinstance(sent, list):
+            sent = [sent]
+        log_msgs = [m for m in sent if m]
+        print(f"📦 {len(log_msgs)} files log channel me forward ho gayi")
+    except Exception as e:
+        # protected content etc. — media re-send try karo
+        print(f"⚠️ Log forward fail ({e}) — send_file se try kar raha hoon")
+        try:
+            for m in collected_files:
+                s = await safe_send_file(log_channel, file=m.media, caption=m.text or "")
+                log_msgs.append(s)
+            print(f"📦 {len(log_msgs)} files log channel me send ho gayi")
+        except Exception as e2:
+            print(f"❌ Log channel me daalna fail: {e2}")
+
+    if log_msgs:
+        log_msgs.sort(key=lambda m: m.id)
+        return log_msgs, log_channel
+
+    # last resort: log fail hua to purane tareeke se chalne do
+    return collected_files, bot_username
+
+
+# ══════════════════════════════════════════════
+#  RENAMER KO BHEJO + WAIT + COLLECT
+#  (bot_username param ab log_channel bhi ho sakta hai)
+# ══════════════════════════════════════════════
+async def send_to_renamer_and_collect(
+    collected_files: list,
+    bot_username,
+    thumb_path: str,
+    renamer_idx: int,
+) -> list:
+    r_bot = RENAMERS[renamer_idx]["bot"]
+    r_out = RENAMERS[renamer_idx]["output_ch"]
+    r_ev  = renamer_events[renamer_idx]
+
+    print(f"\n📤 Renamer #{renamer_idx+1} (@{r_bot}) ko bhej raha hoon...")
+
+    out_msgs    = await client.get_messages(r_out, limit=1)
+    out_last_id = out_msgs[0].id if out_msgs else 0
+
+    sent_img = await safe_send_file(r_bot, file=thumb_path)
+    await asyncio.sleep(2)
+
+    await safe_send_message(r_bot, "/thumb", reply_to=sent_img.id)
+    await asyncio.sleep(5)
+
+    print(f"  {len(collected_files)} files forward kar raha hoon...")
+    await safe_forward_messages(
+        r_bot,
+        collected_files,
+        bot_username,
+        drop_author=True,
+    )
+    await asyncio.sleep(10)
+
+    await safe_send_message(r_bot, "/done")
+    await asyncio.sleep(15)
+
+    bot_msgs       = await client.get_messages(r_bot, limit=5)
+    button_clicked = False
+    for bm in bot_msgs:
+        if bm.buttons:
+            last_btn = bm.buttons[-1][-1]
+            print(f"  Button click: '{last_btn.text}'")
+            await last_btn.click()
+            print(f"  ✅ Button clicked!")
+            button_clicked = True
+            break
+    if not button_clicked:
+        print(f"  ❌ Button nahi mila")
+
+    print(f"⏳ Renamer #{renamer_idx+1} Task Completed ka wait...")
+    r_ev.clear()
+    try:
+        await asyncio.wait_for(r_ev.wait(), timeout=RENAMER_TIMEOUT)
+        print(f"✅ Renamer #{renamer_idx+1} done!")
+    except asyncio.TimeoutError:
+        print(f"⚠️ Renamer #{renamer_idx+1} timeout")
+
+    await asyncio.sleep(3)
+
+    out_new_msgs  = await client.get_messages(r_out, limit=50)
+    renamed_files = []
+    for m in out_new_msgs:
+        if m.id <= out_last_id:
+            break
+        if m.media:
+            renamed_files.append(m)
+            print(f"  Renamed file: {m.id}")
+
+    print(f"Total {len(renamed_files)} renamed files (Renamer #{renamer_idx+1})")
+
+    if not renamed_files:
+        print(f"❌ Renamer #{renamer_idx+1} — koi file nahi mili")
+        return []
+
+    async with file_group_lock:
+        grp_msgs    = await client.get_messages(file_group, limit=1)
+        grp_last_id = grp_msgs[0].id if grp_msgs else 0
+
+        await safe_forward_messages(
+            file_group,
+            renamed_files,
+            r_out,
+            drop_author=True,
+        )
+        print(f"✅ Files group mein forward ho gayi! (Renamer #{renamer_idx+1})")
+        await asyncio.sleep(2)
+
+        forwarded  = await client.get_messages(file_group, limit=len(renamed_files) + 5)
+        group_msgs = [m for m in forwarded if m.id > grp_last_id and m.media]
+
+    print(f"Group mein {len(group_msgs)} messages (Renamer #{renamer_idx+1})")
+    return group_msgs
+
+
+# ══════════════════════════════════════════════
+#  BATCH + SHORTEN + STAGING UPDATE
+# ══════════════════════════════════════════════
+async def batch_shorten_and_update(
+    group_msgs:   list,
+    old_link:     str,
+    refs:         dict,
+    staging_lock: asyncio.Lock,
+) -> bool:
+
+    async with storage_bot_lock:
+        print(f"🔒 storage_bot_lock acquired — batch+shorten+update shuru")
+
+        _drain_queue(storage_bot_queue)
+        raw_id = str(file_group).replace("-100", "")
+
+        if len(group_msgs) == 1:
+            print(f"📄 Single file — /genlink + forward")
+            await safe_send_message(storage_bot, "/genlink")
+
+            ack = await wait_for_storage_message(timeout=STORAGE_ACK_TIMEOUT)
+            if ack is None:
+                print("❌ /genlink ka ack nahi aaya — lock release")
+                return False
+
+            await safe_forward_messages(
+                storage_bot,
+                group_msgs[0],
+                file_group,
+                drop_author=True,
+            )
+
+            print(f"🔘 {GENLINK_BUTTON_TEXT} button ka wait...")
+            clicked = await click_storage_button(
+                GENLINK_BUTTON_TEXT,
+                timeout=GENLINK_LINK_TIMEOUT,
+                label="genlink ",
+                fallback_first=True,
+            )
+            if not clicked:
+                print(f"❌ {GENLINK_BUTTON_TEXT} button nahi mila/click nahi hua — lock release")
+                return False
+        else:
+            first_id   = group_msgs[-1].id
+            last_id    = group_msgs[0].id
+            first_link = f"https://t.me/c/{raw_id}/{first_id}"
+            last_link  = f"https://t.me/c/{raw_id}/{last_id}"
+            print(f"📦 Multi file — /batch {first_id} → {last_id}")
+
+            await safe_send_message(storage_bot, "/batch")
+            ack1 = await wait_for_storage_message(timeout=STORAGE_ACK_TIMEOUT)
+            if ack1 is None:
+                print("❌ /batch ka ack nahi aaya — lock release")
+                return False
+
+            await safe_send_message(storage_bot, first_link)
+            ack2 = await wait_for_storage_message(timeout=STORAGE_ACK_TIMEOUT)
+            if ack2 is None:
+                print("❌ first_link ka ack nahi aaya — lock release")
+                return False
+
+            await safe_send_message(storage_bot, last_link)
+
+        print("⏳ Batch link ka event-driven wait...")
+        if len(group_msgs) == 1:
+            batch_link = await wait_for_storage_link(timeout=GENLINK_LINK_TIMEOUT, label="genlink ")
+        else:
+            batch_link = await wait_for_storage_link(timeout=STORAGE_LINK_TIMEOUT, label="batch ")
+        if not batch_link:
+            print("❌ Batch link nahi mila — lock release")
+            return False
+        print(f"✅ Batch link: {batch_link}")
+
+        _drain_queue(storage_bot_queue)
+        await safe_send_message(storage_bot, "/shortner")
+        ack3 = await wait_for_storage_message(timeout=STORAGE_ACK_TIMEOUT)
+        if ack3 is None:
+            print("❌ /shortner ka ack nahi aaya — lock release")
+            return False
+
+        await safe_send_message(storage_bot, batch_link)
+
+        print("⏳ Short link ka event-driven wait...")
+        short_link = await wait_for_storage_link(timeout=STORAGE_LINK_TIMEOUT, label="shortner ")
+        if not short_link:
+            print("❌ Short link nahi mila — lock release")
+            return False
+        print(f"✅ Short link: {short_link}")
+
+        async with staging_lock:
+            new_caption = refs["caption"].replace(old_link, short_link)
+
+            if new_caption == refs["caption"]:
+                print(f"⚠️ Link replace nahi hua: {old_link}")
+                return True
+
+            try:
+                cap_text, cap_ents = build_caption(new_caption)
+                await client.edit_message(
+                    staging_channel,
+                    refs["msg_id"],
+                    cap_text,
+                    formatting_entities=cap_ents,
+                )
+                refs["caption"] = new_caption
+                print(f"✅ Staging updated: {old_link[:40]} → {short_link[:40]}")
+            except Exception as e:
+                print(f"Edit error: {e}")
+                return False
+
+        print("🔓 storage_bot_lock release")
+        return True
+
+
+# ══════════════════════════════════════════════
+#  MARK FAILED LINK (❌ in staging caption)
+# ══════════════════════════════════════════════
+def _mark_link_failed_in_caption(caption: str, old_link: str) -> str:
+    lines = caption.splitlines()
+
+    target_idx = None
+    for i, line in enumerate(lines):
+        if old_link in line:
+            target_idx = i
+            break
+    if target_idx is None:
+        return caption
+
+    mark_idx = target_idx
+    for j in range(target_idx - 1, max(target_idx - 4, -1), -1):
+        if lines[j].strip():
+            mark_idx = j
+            break
+
+    if not lines[mark_idx].strip().startswith("❌"):
+        lines[mark_idx] = "❌ " + lines[mark_idx]
+
+    return "\n".join(lines)
+
+
+async def mark_link_failed(old_link: str, refs: dict, staging_lock: asyncio.Lock):
+    async with staging_lock:
+        new_caption = _mark_link_failed_in_caption(refs["caption"], old_link)
+        if new_caption == refs["caption"]:
+            return
+        try:
+            cap_text, cap_ents = build_caption(new_caption)
+            await client.edit_message(
+                staging_channel,
+                refs["msg_id"],
+                cap_text,
+                formatting_entities=cap_ents,
+            )
+            refs["caption"] = new_caption
+            print(f"❌ Staging mein mark kiya (failed): {old_link[:40]}")
+        except Exception as e:
+            print(f"Mark-failed edit error: {e}")
+
+
+# ══════════════════════════════════════════════
+#  CAPTION -> (text, entities) WITH BLOCKQUOTE
+# ══════════════════════════════════════════════
+def build_caption(caption_md: str):
+    text, entities = tg_markdown.parse(caption_md)
+    entities = list(entities)
+    offset = 0
+    for ln in text.split("\n"):
+        if ln.strip():
+            length = len(ln.rstrip().encode("utf-16-le")) // 2
+            entities.append(MessageEntityBlockquote(offset=offset, length=length))
+            break
+        offset += len(ln.encode("utf-16-le")) // 2 + 1
+    return text, entities
+
+
+# ══════════════════════════════════════════════
+#  STAGING
+# ══════════════════════════════════════════════
+async def post_to_staging(thumb_path: str, caption: str, refs: dict):
+    cap_text, cap_ents = build_caption(caption)
+    sent = await safe_send_file(
+        staging_channel,
+        file=thumb_path,
+        caption=cap_text,
+        formatting_entities=cap_ents,
+    )
+    refs["msg_id"]  = sent.id
+    refs["caption"] = caption
+    print(f"✅ Staging post ho gaya (id: {sent.id})")
+
+
+async def forward_to_destination(refs: dict):
+    await safe_forward_messages(
+        destination_channel,
+        refs["msg_id"],
+        staging_channel,
+        drop_author=True,
+    )
+    print("✅ Staging → Destination!")
+
+
+# ══════════════════════════════════════════════
+#  IMAGE EDIT
+# ══════════════════════════════════════════════
+def is_image_dark(img: Image.Image, threshold: int = 127) -> bool:
+    grayscale = img.convert("L")
+    data      = list(grayscale.getdata())
+    avg       = sum(data) / len(data)
+    print(f"  Brightness: {avg:.1f} ({'dark' if avg < threshold else 'light'})")
+    return avg < threshold
+
+
+def remove_bg(logo_path: str, is_white_bg: bool) -> Image.Image:
+    logo = Image.open(logo_path).convert("RGBA")
+    data = np.array(logo)
+    r, g, b, a = data[:,:,0], data[:,:,1], data[:,:,2], data[:,:,3]
+    mask = (r > 220) & (g > 220) & (b > 220) if is_white_bg else (r < 35) & (g < 35) & (b < 35)
+    data[mask, 3] = 0
+    return Image.fromarray(data)
+
+
+async def edit_image(msg) -> str | None:
+    if not msg.media:
+        return None
+
+    path          = await msg.download_media()
+    img           = Image.open(path).convert("RGBA")
+    width, height = img.size
+
+    crop_h        = height // 6
+    img           = img.crop((0, 0, width, height - crop_h))
+    width, height = img.size
+
+    dark = is_image_dark(img)
+    logo = remove_bg(LOGO_BLACK_PATH, is_white_bg=False) if dark else remove_bg(LOGO_WHITE_PATH, is_white_bg=True)
+    print(f"  → {'White' if dark else 'Black'} logo")
+
+    logo_w = int(width * LOGO_SIZE_RATIO)
+    logo_h = int(logo.height * (logo_w / logo.width))
+    logo   = logo.resize((logo_w, logo_h), Image.LANCZOS)
+
+    sample_w = logo_w + LOGO_PADDING * 2
+    sample_h = logo_h + LOGO_PADDING * 2
+    gray_arr = np.array(img.convert("L"), dtype=np.float32)
+
+    def sobel_edges(g):
+        gx = np.abs(np.diff(g, axis=1, append=g[:, -1:]))
+        gy = np.abs(np.diff(g, axis=0, append=g[-1:, :]))
+        return gx + gy
+
+    edges = sobel_edges(gray_arr)
+
+    corner_regions = {
+        "top_left":     edges[:sample_h,          :sample_w],
+        "top_right":    edges[:sample_h,           width - sample_w:],
+        "bottom_left":  edges[height - sample_h:, :sample_w],
+        "bottom_right": edges[height - sample_h:, width - sample_w:],
+    }
+
+    best_corner = min(corner_regions, key=lambda k: corner_regions[k].mean())
+    print(f"  → Best corner: {best_corner} (edge score: {corner_regions[best_corner].mean():.2f})")
+
+    corner_positions = {
+        "top_left":     (LOGO_PADDING,                   LOGO_PADDING),
+        "top_right":    (width  - logo_w - LOGO_PADDING, LOGO_PADDING),
+        "bottom_left":  (LOGO_PADDING,                   height - logo_h - LOGO_PADDING),
+        "bottom_right": (width  - logo_w - LOGO_PADDING, height - logo_h - LOGO_PADDING),
+    }
+    paste_x, paste_y = corner_positions[best_corner]
+    img.paste(logo, (paste_x, paste_y), logo)
+
+    source_path = Path(path)
+    new_path = source_path.with_name(f"edited_{source_path.stem}.jpg")
+    img.convert("RGB").save(new_path, "JPEG", quality=95)
+    print(f"✅ Image edited: {new_path}")
+
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+
+    return str(new_path)
+
+
+def cleanup_image(path: str):
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+
+
+# ══════════════════════════════════════════════
+#  STEP 1 — BYPASS + FILES COLLECT
+# ══════════════════════════════════════════════
+async def bypass_and_collect(link: str, link_index: int, label: str):
+    print(f"\n{'═'*50}")
+    print(f"🔗 Link {link_index} ({label}) bypass shuru: {link}")
+
+    try:
+        async with bypass_bot_lock:
+            print(f"🔒 bypass_bot_lock acquired for link {link_index}")
+            bypassed_url = await bypass_link(link)
+            print(f"🔓 bypass_bot_lock release for link {link_index}")
+
+        if not bypassed_url:
+            print(f"Link {link_index} bypass fail — skip")
+            return None, None
+
+        tg_url = await get_tg_deep_link(bypassed_url)
+        if not tg_url:
+            print(f"Link {link_index} tg:// fail — skip")
+            return None, None
+
+        async with file_bot_lock:
+            print(f"🔒 file_bot_lock acquired for link {link_index}")
+            collected_files, source_peer = await collect_files_from_bot(tg_url)
+            print(f"🔓 file_bot_lock released for link {link_index}")
+
+        if not collected_files:
+            print(f"Link {link_index} files nahi mili — skip")
+            return None, None
+
+        print(f"✅ Link {link_index} ({label}) files ready ({len(collected_files)} files)")
+        return collected_files, source_peer
+
+    except Exception as e:
+        print(f"❌ Link {link_index} unexpected error — skipping this link: {e}")
+        return None, None
+
+
+# ══════════════════════════════════════════════
+#  STEP 2 — RENAMER + BATCH + SHORTEN + UPDATE
+# ══════════════════════════════════════════════
+async def renamer_and_post(
+    link:            str,
+    link_index:      int,
+    label:           str,
+    collected_files: list,
+    source_peer,
+    thumb_path:      str,
+    refs:            dict,
+    staging_lock:    asyncio.Lock,
+):
+    renamer_idx = await get_free_renamer_idx()
+    print(f"🤖 {label} → Renamer #{renamer_idx+1} mila, shuru...")
+
+    try:
+        group_msgs = await send_to_renamer_and_collect(
+            collected_files, source_peer, thumb_path, renamer_idx
+        )
+        if not group_msgs:
+            print(f"❌ {label} — group msgs nahi mile")
+            await mark_link_failed(link, refs, staging_lock)
+            return
+
+        success = await batch_shorten_and_update(group_msgs, link, refs, staging_lock)
+        if success:
+            print(f"✅ {label} pura hua!")
+        else:
+            print(f"❌ {label} batch/shorten fail")
+            await mark_link_failed(link, refs, staging_lock)
+
+    except Exception as e:
+        print(f"❌ {label} unexpected error: {e}")
+        await mark_link_failed(link, refs, staging_lock)
+    finally:
+        release_renamer(renamer_idx)
+
+
+# ══════════════════════════════════════════════
+#  PROCESS POST
+# ══════════════════════════════════════════════
+async def process_post(event):
+    try:
+        msg  = event.message
+        text = msg.text or ""
+
+        links = extract_links(text)
+        print(f"\nLinks extracted: {links}")
+
+        if not links:
+            print("No links — skip")
+            return
+
+        thumb_path = await edit_image(msg)
+        if not thumb_path:
+            print("Image nahi mili — skip")
+            return
+
+        edited_text = edit_caption(text)
+
+        refs = {
+            "msg_id":     None,
+            "caption":    None,
+            "thumb_path": thumb_path,
+        }
+
+        staging_lock = asyncio.Lock()
+
+        await post_to_staging(thumb_path, edited_text, refs)
+
+        print(f"📋 Links to process ({len(links)}): {[lbl for lbl, _ in links]}")
+
+        # ══ STEP 1: Bypass + Files — SEQUENTIAL ══
+        collected = {}
+        for idx, (label, url) in enumerate(links, start=1):
+            f, b = await bypass_and_collect(url, idx, label)
+            collected[idx] = (f, b)
+            if not f:
+                await mark_link_failed(url, refs, staging_lock)
+
+        # ══ STEP 2: Renamer tasks — PARALLEL ═════
+        tasks = []
+        for idx, (label, url) in enumerate(links, start=1):
+            f, b = collected.get(idx, (None, None))
+            if f:
+                task = asyncio.create_task(
+                    renamer_and_post(
+                        url,
+                        idx,
+                        label,
+                        f, b,
+                        thumb_path,
+                        refs,
+                        staging_lock,
+                    )
+                )
+                tasks.append(task)
+
+        if tasks:
+            await asyncio.gather(*tasks)
+
+        print(f"\n{'═'*50}")
+        print("✅ Saari links done!")
+
+        await forward_to_destination(refs)
+        cleanup_image(thumb_path)
+
+        print("✅ Sab kuch ho gaya!")
+
+    except Exception as e:
+        print(f"process_post error: {e}")
+
+
+# ══════════════════════════════════════════════
+#  QUEUE WORKER
+# ══════════════════════════════════════════════
+post_queue = asyncio.Queue()
+
+
+async def process_post_with_semaphore(event):
+    async with post_semaphore:
+        await process_post(event)
+
+
+async def queue_worker():
+    while True:
+        event = await post_queue.get()
+        print(f"\n📋 Post uthaya | Queue size: {post_queue.qsize()}")
+        try:
+            asyncio.create_task(process_post_with_semaphore(event))
+        except Exception as e:
+            print(f"Queue worker error: {e}")
+        finally:
+            post_queue.task_done()
+
+
+# ══════════════════════════════════════════════
+#  EVENT HANDLER
+# ══════════════════════════════════════════════
+@client.on(events.NewMessage(chats=source_channels))
+async def handler(event):
+    msg = event.message
+    if msg.id in processed:
+        return
+    processed.add(msg.id)
+    print(f"📥 Naya post (id: {msg.id}) | Queue: {post_queue.qsize() + 1}")
+    await post_queue.put(event)
+
+
+# ══════════════════════════════════════════════
+#  ENTRY POINT
+# ══════════════════════════════════════════════
+async def main():
+    await client.start()
+    print("Bot started!")
+    asyncio.create_task(queue_worker())
+    await client.run_until_disconnected()
+
+
+asyncio.run(main())

@@ -11,12 +11,11 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
 playwright install --with-deps chromium
-cp .env.example .env
 nano .env
 chmod 600 .env
 ```
 
-Set `API_ID` and `API_HASH` in `.env`, and check the channel IDs, bot usernames, and renamer output IDs. `SOURCE_CHANNELS` accepts comma-separated IDs. `RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer. Relative logo and session paths are resolved from the project directory.
+Set `API_ID`, `API_HASH`, `SOURCE_CHANNELS`, `DESTINATION_CHANNEL`, `FILE_GROUP`, `STAGING_CHANNEL`, `LOG_CHANNEL`, `BYPASS_BOT`, `STORAGE_BOT`, and `RENAMERS` in `.env`. `SOURCE_CHANNELS` accepts comma-separated IDs. `RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer. Relative logo and session paths are resolved from the project directory.
 
 Log in once interactively to create the persistent Telethon session:
 
@@ -65,3 +64,9 @@ sudo systemctl enable --now telegram-worker
 sudo systemctl status telegram-worker
 sudo journalctl -u telegram-worker -f
 ```
+
+## Railway
+
+The included `railpack.json` sets the worker start command to `python mainn.py`. In the Railway service's Variables settings, configure the required environment variables listed above and set `RAILPACK_PYTHON_PLAYWRIGHT_INSTALL=1` so Chromium and its system dependencies are installed during the build. `SOURCE_CHANNELS` should be comma-separated, and `RENAMERS` should be a JSON array.
+
+Railway's default filesystem is ephemeral. Attach a volume and set `SESSION_PATH` to a path on that volume (for example, `/data/session`) so the Telegram login session survives restarts and redeploys.

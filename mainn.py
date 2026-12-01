@@ -23,6 +23,7 @@ import json
 import unicodedata
 import re
 import os
+import sys
 from pathlib import Path
 import numpy as np
 from dotenv import load_dotenv
@@ -30,6 +31,7 @@ from urllib.parse import urlparse, parse_qs
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, BotResponseTimeoutError
 from telethon.extensions import markdown as tg_markdown
+from telethon.sessions import StringSession
 from telethon.tl.types import MessageEntityBlockquote
 from PIL import Image
 from playwright.async_api import async_playwright
@@ -114,6 +116,7 @@ RENAMERS = _load_renamers()
 LOGO_WHITE_PATH = _configured_path("LOGO_WHITE_PATH", "logoblack.jpeg")
 LOGO_BLACK_PATH = _configured_path("LOGO_BLACK_PATH", "logowhite.jpeg")
 SESSION_PATH = _configured_path("SESSION_PATH", "session")
+TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "").strip()
 LOGO_SIZE_RATIO = 0.45
 LOGO_PADDING    = 20
 
@@ -138,7 +141,12 @@ GENLINK_LINK_TIMEOUT = 150
 GENLINK_BUTTON_TEXT  = "GENERATE LINK"
 # ─────────────────────────────────────────────
 
-client           = TelegramClient(SESSION_PATH, api_id, api_hash)
+telegram_session = (
+    StringSession(TELEGRAM_SESSION_STRING)
+    if TELEGRAM_SESSION_STRING
+    else SESSION_PATH
+)
+client           = TelegramClient(telegram_session, api_id, api_hash)
 processed        = set()
 renamer_events   = [asyncio.Event() for _ in RENAMERS]
 file_group_lock  = asyncio.Lock()
@@ -1232,7 +1240,19 @@ async def handler(event):
 #  ENTRY POINT
 # ══════════════════════════════════════════════
 async def main():
-    await client.start()
+    await client.connect()
+    if not await client.is_user_authorized():
+        if TELEGRAM_SESSION_STRING:
+            raise RuntimeError(
+                "TELEGRAM_SESSION_STRING is invalid or no longer authorized. "
+                "Generate a new session string and update the Railway variable."
+            )
+        if not sys.stdin.isatty():
+            raise RuntimeError(
+                "Telegram login is required, but this process has no interactive terminal. "
+                "Run generate_session.py locally and set TELEGRAM_SESSION_STRING in Railway."
+            )
+        await client.start()
     print("Bot started!")
     asyncio.create_task(queue_worker())
     await client.run_until_disconnected()

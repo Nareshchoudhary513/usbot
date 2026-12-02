@@ -133,6 +133,7 @@ SKIP_LINE_MARKERS = ["simple video", "sample video", "how to download", "click h
 BYPASS_TIMEOUT     = 120
 BYPASS_MAX_RETRIES = 2
 BYPASS_RETRY_WAIT  = 5
+BYPASS_MAX_HOPS    = 3
 
 # ─── STORAGE BOT WAIT CONFIG (event-driven) ───
 STORAGE_ACK_TIMEOUT  = 20
@@ -484,49 +485,58 @@ def edit_caption(text: str) -> str:
 # ══════════════════════════════════════════════
 #  BYPASS LINK
 # ══════════════════════════════════════════════
+def _is_bypass_intermediate(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.hostname and parsed.hostname.lower() in {"t.me", "telegram.me"}:
+        return False
+    return bool(parse_qs(parsed.query).get("url"))
+
+
 async def bypass_link(link: str) -> str | None:
-    for attempt in range(1, BYPASS_MAX_RETRIES + 1):
-        print(f"🔄 Bypass attempt #{attempt}/{BYPASS_MAX_RETRIES}: {link}")
-
-        loop = asyncio.get_event_loop()
-        fut  = loop.create_future()
-        bypass_pending[link] = fut
-
-        try:
-            await safe_send_message(bypass_bot, link)
-            print(f"  📨 Link bheja — bot ka wait kar raha hoon (max {BYPASS_TIMEOUT}s)...")
-
-            url = await asyncio.wait_for(
-                asyncio.shield(fut),
-                timeout=BYPASS_TIMEOUT,
+    current_link = link
+    for hop in range(1, BYPASS_MAX_HOPS + 1):
+        url = None
+        for attempt in range(1, BYPASS_MAX_RETRIES + 1):
+            print(
+                f"🔄 Bypass hop #{hop}/{BYPASS_MAX_HOPS}, "
+                f"attempt #{attempt}/{BYPASS_MAX_RETRIES}: {current_link}"
             )
 
-            bypass_pending.pop(link, None)
-            print(f"✅ Bypassed URL (attempt #{attempt}): {url}")
+            fut = asyncio.get_event_loop().create_future()
+            bypass_pending[current_link] = fut
+
+            try:
+                await safe_send_message(bypass_bot, current_link)
+                print(f"  📨 Link bheja — bot ka wait kar raha hoon (max {BYPASS_TIMEOUT}s)...")
+                url = await asyncio.wait_for(
+                    asyncio.shield(fut),
+                    timeout=BYPASS_TIMEOUT,
+                )
+                break
+            except asyncio.TimeoutError:
+                print(f"  ⏰ Attempt #{attempt} timeout ({BYPASS_TIMEOUT}s)")
+            except Exception as e:
+                print(f"  ❌ Attempt #{attempt} error: {e}")
+            finally:
+                if bypass_pending.get(current_link) is fut:
+                    bypass_pending.pop(current_link)
+
+            if attempt < BYPASS_MAX_RETRIES:
+                print(f"  🔁 {BYPASS_RETRY_WAIT}s baad retry #{attempt + 1}...")
+                await asyncio.sleep(BYPASS_RETRY_WAIT)
+
+        if url is None:
+            print(f"  ❌ Bypass attempts khatam: {current_link}")
+            return None
+
+        if not _is_bypass_intermediate(url):
+            print(f"✅ Final bypassed URL (hop #{hop}): {url}")
             return url
 
-        except asyncio.TimeoutError:
-            bypass_pending.pop(link, None)
-            print(f"  ⏰ Attempt #{attempt} timeout ({BYPASS_TIMEOUT}s)")
+        print(f"  🔁 Intermediate URL mila; bypass bot ko dobara bhej raha hoon: {url}")
+        current_link = url
 
-            if attempt < BYPASS_MAX_RETRIES:
-                print(f"  🔁 {BYPASS_RETRY_WAIT}s baad retry #{attempt + 1}...")
-                await asyncio.sleep(BYPASS_RETRY_WAIT)
-            else:
-                print(f"  ❌ Saare {BYPASS_MAX_RETRIES} attempts khatam: {link}")
-                return None
-
-        except Exception as e:
-            bypass_pending.pop(link, None)
-            print(f"  ❌ Attempt #{attempt} error: {e}")
-
-            if attempt < BYPASS_MAX_RETRIES:
-                print(f"  🔁 {BYPASS_RETRY_WAIT}s baad retry #{attempt + 1}...")
-                await asyncio.sleep(BYPASS_RETRY_WAIT)
-            else:
-                print(f"  ❌ Saare attempts fail: {link}")
-                return None
-
+    print(f"  ❌ Bypass hop limit ({BYPASS_MAX_HOPS}) reached: {current_link}")
     return None
 
 

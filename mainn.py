@@ -963,6 +963,10 @@ def _build_destination_caption(refs: dict) -> str:
     if not replacements:
         return caption
 
+    for link in sorted(replacements, key=len, reverse=True):
+        anchor_pattern = re.compile(r"\[[^\]]*\]\(" + re.escape(link) + r"\)")
+        caption = anchor_pattern.sub(lambda _: replacements[link], caption)
+
     pattern = re.compile(
         "|".join(re.escape(link) for link in sorted(replacements, key=len, reverse=True))
     )
@@ -1229,7 +1233,8 @@ async def process_post(event):
             print(f"No channel routing configured for source {event.chat_id} — skip")
             return
 
-        links = extract_links(text)
+        source_markdown = tg_markdown.unparse(text, msg.entities or [])
+        links = extract_links(source_markdown)
         print(f"\nLinks extracted: {links}")
 
         if not links:
@@ -1241,7 +1246,6 @@ async def process_post(event):
             print("Image nahi mili — skip")
             return
 
-        source_markdown = tg_markdown.unparse(text, msg.entities or [])
         edited_text = edit_caption(source_markdown)
 
         refs = {

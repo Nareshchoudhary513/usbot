@@ -483,10 +483,6 @@ def extract_links(text: str) -> list[tuple[str, str]]:
         if not urls:
             continue
 
-        url = _clean_url(urls[0])
-        if not url or url in seen:
-            continue
-
         label = None
         for j in range(i - 1, max(i - 4, -1), -1):
             cand = lines[j].strip()
@@ -498,11 +494,17 @@ def extract_links(text: str) -> list[tuple[str, str]]:
             cand = re.sub(r'[\[\]\(\)🔰👇*]', '', cand).strip(' :')
             label = cand if cand else None
             break
-        if not label:
-            label = f"link_{len(results) + 1}"
 
-        seen.add(url)
-        results.append((label, url))
+        for raw_url in urls:
+            url = _clean_url(raw_url)
+            if not url or url in seen:
+                continue
+
+            link_label = label or f"link_{len(results) + 1}"
+            if label and len(urls) > 1:
+                link_label = f"{label} {len(results) + 1}"
+            seen.add(url)
+            results.append((link_label, url))
 
     print(f"✅ Extracted links: {results}")
     return results
@@ -955,10 +957,16 @@ async def post_to_staging(thumb_path: str, caption: str, refs: dict):
 
 def _build_destination_caption(refs: dict) -> str:
     caption = refs["base_caption"]
+    replacements = {}
     for _, link in refs["links"]:
-        replacement = refs["link_results"].get(link, PENDING_LINK_TEXT)
-        caption = caption.replace(link, replacement)
-    return caption
+        replacements[link] = refs["link_results"].get(link, PENDING_LINK_TEXT)
+    if not replacements:
+        return caption
+
+    pattern = re.compile(
+        "|".join(re.escape(link) for link in sorted(replacements, key=len, reverse=True))
+    )
+    return pattern.sub(lambda match: replacements[match.group(0)], caption)
 
 
 async def update_destination_link(refs: dict, link: str, short_link: str | None):

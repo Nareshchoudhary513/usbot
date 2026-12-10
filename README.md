@@ -12,10 +12,35 @@ python3 -m venv .venv
 python -m pip install -r requirements.txt
 playwright install --with-deps chromium
 nano .env
+cp channels.example.json channels.json
+nano channels.json
 chmod 600 .env
 ```
 
-Set `API_ID`, `API_HASH`, `SOURCE_CHANNELS`, `DESTINATION_CHANNEL`, `FILE_GROUP`, `STAGING_CHANNEL`, `LOG_CHANNEL`, `BYPASS_BOT`, `STORAGE_BOT`, and `RENAMERS` in `.env`. `SOURCE_CHANNELS` accepts comma-separated IDs. `RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer. Relative logo and session paths are resolved from the project directory.
+Put global settings and credentials such as `API_ID`, `API_HASH`, `FILE_GROUP`, `LOG_CHANNEL`, `BYPASS_BOT`, and `RENAMERS` in `.env`. Edit `channels.json` in the project root (the same folder as `mainn.py`) for all per-source routing. Add one object for each source:
+
+```json
+[
+  {
+    "source_channel": -1001111111111,
+    "destination_channel": -1004444444444,
+    "staging_channel": -1007777777777,
+    "storage_bot": "storage_bot_one"
+  },
+  {
+    "source_channel": -1002222222222,
+    "destination_channel": -1005555555555,
+    "staging_channel": -1008888888888,
+    "storage_bot": "storage_bot_two"
+  }
+]
+```
+
+Each object is one fixed route: its source always uses the destination, staging channel, and storage bot in that same object. To add or change a channel mapping, edit only `channels.json`; use integer Telegram IDs (not quoted strings) and the storage bot username with or without `@`. Repeated destination, staging, or storage values are allowed when intentionally shared. `channels.json` is ignored by Git so your real channel routes are not published. Copy `channels.example.json` as a starting template.
+
+`RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer, for example `RENAMERS=[{"bot":"renamer_one","output_ch":-1001234567890}]`. For Railway, set the global environment variables under the service’s **Variables** page and include `channels.json` in the deployed project files.
+
+Up to two source posts are processed in parallel, with each post’s links handled in order. Each post is staged immediately; its destination post appears once the first source link has completed, with unfinished links marked “⏳ Coming soon...”. The destination caption is edited as further links complete. Relative logo and session paths are resolved from the project directory.
 
 For Railway, generate a Telethon StringSession on your own computer. Put `API_ID` and `API_HASH` in a local `.env`, install the requirements, then run:
 
@@ -67,6 +92,6 @@ sudo journalctl -u telegram-worker -f
 
 ## Railway
 
-The included `railpack.json` sets the worker start command to `python mainn.py`. In the Railway service's Variables settings, configure the required environment variables listed above, add `TELEGRAM_SESSION_STRING` from the local generation step, and set `RAILPACK_PYTHON_PLAYWRIGHT_INSTALL=1` so Chromium and its system dependencies are installed during the build. `SOURCE_CHANNELS` should be comma-separated, and `RENAMERS` should be a JSON array.
+The included `railpack.json` sets the worker start command to `python mainn.py`. In the Railway service's Variables settings, configure the global environment variables, add `TELEGRAM_SESSION_STRING` from the local generation step, and set `RAILPACK_PYTHON_PLAYWRIGHT_INSTALL=1` so Chromium and its system dependencies are installed during the build. Since `channels.json` is private and ignored by Git, set `CHANNELS_JSON` to the JSON array of routes from that file in Railway Variables.
 
 The session-string variable avoids relying on Railway's ephemeral filesystem for Telegram login state.

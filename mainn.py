@@ -59,15 +59,53 @@ def _env_int(name: str) -> int:
         raise ValueError(f"{name} must be an integer") from exc
 
 
-def _env_int_list(name: str) -> list[int]:
-    values = _required_env(name).split(",")
-    try:
-        parsed = [int(value.strip()) for value in values if value.strip()]
-    except ValueError as exc:
-        raise ValueError(f"{name} must be comma-separated integers") from exc
-    if not parsed:
-        raise ValueError(f"{name} must contain at least one channel ID")
-    return parsed
+def _load_channel_routes(config_path: Path) -> dict[int, dict]:
+    configured_json = os.getenv("CHANNELS_JSON", "").strip()
+    if configured_json:
+        try:
+            entries = json.loads(configured_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError("CHANNELS_JSON must contain valid JSON") from exc
+    else:
+        try:
+            entries = json.loads(config_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise ValueError(
+                f"Missing channel routing file: {config_path}; "
+                "create it or set CHANNELS_JSON"
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{config_path} must contain valid JSON") from exc
+
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{config_path} must contain at least one channel route")
+
+    routes = {}
+    channel_fields = ("source_channel", "destination_channel", "staging_channel")
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Channel route {index} must be a JSON object")
+
+        route = {}
+        for field in channel_fields:
+            channel_id = entry.get(field)
+            if type(channel_id) is not int:
+                raise ValueError(f"Channel route {index} field {field} must be an integer ID")
+            route[field] = channel_id
+
+        storage_bot = entry.get("storage_bot")
+        if not isinstance(storage_bot, str) or not storage_bot.strip():
+            raise ValueError(f"Channel route {index} must have a storage_bot username")
+        route["storage_bot"] = storage_bot.strip().lstrip("@")
+        if not route["storage_bot"]:
+            raise ValueError(f"Channel route {index} storage_bot username cannot be empty")
+
+        source = route["source_channel"]
+        if source in routes:
+            raise ValueError(f"Duplicate source_channel in channel route {index}: {source}")
+        routes[source] = route
+
+    return routes
 
 
 def _load_renamers() -> list[dict]:
@@ -103,14 +141,14 @@ def _configured_path(name: str, default: str) -> str:
 
 api_id = _env_int("API_ID")
 api_hash = _required_env("API_HASH")
-source_channels = _env_int_list("SOURCE_CHANNELS")
-destination_channel = _env_int("DESTINATION_CHANNEL")
+channel_routes = _load_channel_routes(BASE_DIR / "channels.json")
+source_channels = list(channel_routes)
 file_group = _env_int("FILE_GROUP")
-staging_channel = _env_int("STAGING_CHANNEL")
 log_channel = _env_int("LOG_CHANNEL")
 
 bypass_bot = _required_env("BYPASS_BOT").lstrip("@")
-storage_bot = _required_env("STORAGE_BOT").lstrip("@")
+storage_bots = [route["storage_bot"] for route in channel_routes.values()]
+storage_bot_names = list(dict.fromkeys(storage_bots))
 RENAMERS = _load_renamers()
 
 LOGO_WHITE_PATH = _configured_path("LOGO_WHITE_PATH", "logoblack.jpeg")
@@ -125,6 +163,7 @@ FILE_POLL_INTERVAL = 5
 FILE_WAIT_TIMEOUT  = 60
 RENAMER_TIMEOUT    = 7200
 HOW_TO_LINK        = os.getenv("HOW_TO_LINK", "https://t.me/howtoopenlinkslucifer/29").strip()
+PENDING_LINK_TEXT  = "⏳ Coming soon..."
 
 # ─── LINE MARKERS TO IGNORE ───────────────────
 SKIP_LINE_MARKERS = ["simple video", "sample video", "how to download", "click here"]
@@ -159,12 +198,12 @@ renamer_lock = asyncio.Lock()
 
 bypass_bot_lock  = asyncio.Lock()
 file_bot_lock    = asyncio.Lock()
-storage_bot_lock = asyncio.Lock()
+storage_bot_locks = {bot.lower(): asyncio.Lock() for bot in set(storage_bots)}
 post_semaphore   = asyncio.Semaphore(2)
 
 INTER_SEND_DELAY = 1.5
 
-storage_bot_queue: asyncio.Queue = asyncio.Queue()
+storage_bot_queues = {bot.lower(): asyncio.Queue() for bot in set(storage_bots)}
 
 
 async def get_free_renamer_idx() -> int:
@@ -259,31 +298,42 @@ async def bypass_watcher(event):
 # ══════════════════════════════════════════════
 #  STORAGE BOT WATCHER
 # ══════════════════════════════════════════════
-@client.on(events.NewMessage(chats=storage_bot, incoming=True))
+@client.on(events.NewMessage(chats=storage_bot_names, incoming=True))
 async def storage_bot_watcher(event):
-    await storage_bot_queue.put(event.message)
+    chat = await event.get_chat()
+    bot = (getattr(chat, "username", "") or "").lower()
+    queue = storage_bot_queues.get(bot)
+    if queue is not None:
+        await queue.put(event.message)
 
 
-@client.on(events.MessageEdited(chats=storage_bot, incoming=True))
+@client.on(events.MessageEdited(chats=storage_bot_names, incoming=True))
 async def storage_bot_edit_watcher(event):
-    await storage_bot_queue.put(event.message)
+    chat = await event.get_chat()
+    bot = (getattr(chat, "username", "") or "").lower()
+    queue = storage_bot_queues.get(bot)
+    if queue is not None:
+        await queue.put(event.message)
 
 
-async def wait_for_storage_message(timeout: float = STORAGE_ACK_TIMEOUT):
+async def wait_for_storage_message(storage_bot: str, timeout: float = STORAGE_ACK_TIMEOUT):
     try:
-        return await asyncio.wait_for(storage_bot_queue.get(), timeout=timeout)
+        queue = storage_bot_queues[storage_bot.lower()]
+        return await asyncio.wait_for(queue.get(), timeout=timeout)
     except asyncio.TimeoutError:
         return None
 
 
-async def wait_for_storage_link(timeout: float = STORAGE_LINK_TIMEOUT, label: str = "") -> str | None:
+async def wait_for_storage_link(
+    storage_bot: str, timeout: float = STORAGE_LINK_TIMEOUT, label: str = ""
+) -> str | None:
     loop = asyncio.get_event_loop()
     deadline = loop.time() + timeout
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
             return None
-        msg = await wait_for_storage_message(timeout=remaining)
+        msg = await wait_for_storage_message(storage_bot, timeout=remaining)
         if msg is None:
             return None
         preview = (msg.text or "").strip().replace("\n", " ")[:80]
@@ -311,7 +361,7 @@ def _norm_btn_text(t: str) -> str:
     return "".join(c for c in t if c.isascii() and c.isalpha())
 
 
-async def click_storage_button(button_text: str, timeout: float = 30, label: str = "",
+async def click_storage_button(storage_bot: str, button_text: str, timeout: float = 30, label: str = "",
                                fallback_first: bool = False) -> bool:
     target = _norm_btn_text(button_text)
     loop = asyncio.get_event_loop()
@@ -320,7 +370,7 @@ async def click_storage_button(button_text: str, timeout: float = 30, label: str
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False
-        msg = await wait_for_storage_message(timeout=remaining)
+        msg = await wait_for_storage_message(storage_bot, timeout=remaining)
         if msg is None:
             return False
 
@@ -767,29 +817,28 @@ async def send_to_renamer_and_collect(
 
 
 # ══════════════════════════════════════════════
-#  BATCH + SHORTEN + STAGING UPDATE
+#  BATCH + SHORTEN
 # ══════════════════════════════════════════════
 async def batch_shorten_and_update(
     group_msgs:   list,
-    old_link:     str,
-    refs:         dict,
-    staging_lock: asyncio.Lock,
-) -> bool:
+    storage_bot:  str,
+) -> str | None:
 
-    async with storage_bot_lock:
-        print(f"🔒 storage_bot_lock acquired — batch+shorten+update shuru")
+    async with storage_bot_locks[storage_bot.lower()]:
+        print(f"🔒 storage lock acquired for @{storage_bot} — batch+shorten shuru")
 
-        _drain_queue(storage_bot_queue)
+        queue = storage_bot_queues[storage_bot.lower()]
+        _drain_queue(queue)
         raw_id = str(file_group).replace("-100", "")
 
         if len(group_msgs) == 1:
             print(f"📄 Single file — /genlink + forward")
             await safe_send_message(storage_bot, "/genlink")
 
-            ack = await wait_for_storage_message(timeout=STORAGE_ACK_TIMEOUT)
+            ack = await wait_for_storage_message(storage_bot, timeout=STORAGE_ACK_TIMEOUT)
             if ack is None:
                 print("❌ /genlink ka ack nahi aaya — lock release")
-                return False
+                return None
 
             await safe_forward_messages(
                 storage_bot,
@@ -800,6 +849,7 @@ async def batch_shorten_and_update(
 
             print(f"🔘 {GENLINK_BUTTON_TEXT} button ka wait...")
             clicked = await click_storage_button(
+                storage_bot,
                 GENLINK_BUTTON_TEXT,
                 timeout=GENLINK_LINK_TIMEOUT,
                 label="genlink ",
@@ -807,7 +857,7 @@ async def batch_shorten_and_update(
             )
             if not clicked:
                 print(f"❌ {GENLINK_BUTTON_TEXT} button nahi mila/click nahi hua — lock release")
-                return False
+                return None
         else:
             first_id   = group_msgs[-1].id
             last_id    = group_msgs[0].id
@@ -816,113 +866,51 @@ async def batch_shorten_and_update(
             print(f"📦 Multi file — /batch {first_id} → {last_id}")
 
             await safe_send_message(storage_bot, "/batch")
-            ack1 = await wait_for_storage_message(timeout=STORAGE_ACK_TIMEOUT)
+            ack1 = await wait_for_storage_message(storage_bot, timeout=STORAGE_ACK_TIMEOUT)
             if ack1 is None:
                 print("❌ /batch ka ack nahi aaya — lock release")
-                return False
+                return None
 
             await safe_send_message(storage_bot, first_link)
-            ack2 = await wait_for_storage_message(timeout=STORAGE_ACK_TIMEOUT)
+            ack2 = await wait_for_storage_message(storage_bot, timeout=STORAGE_ACK_TIMEOUT)
             if ack2 is None:
                 print("❌ first_link ka ack nahi aaya — lock release")
-                return False
+                return None
 
             await safe_send_message(storage_bot, last_link)
 
         print("⏳ Batch link ka event-driven wait...")
         if len(group_msgs) == 1:
-            batch_link = await wait_for_storage_link(timeout=GENLINK_LINK_TIMEOUT, label="genlink ")
+            batch_link = await wait_for_storage_link(
+                storage_bot, timeout=GENLINK_LINK_TIMEOUT, label="genlink "
+            )
         else:
-            batch_link = await wait_for_storage_link(timeout=STORAGE_LINK_TIMEOUT, label="batch ")
+            batch_link = await wait_for_storage_link(
+                storage_bot, timeout=STORAGE_LINK_TIMEOUT, label="batch "
+            )
         if not batch_link:
             print("❌ Batch link nahi mila — lock release")
-            return False
+            return None
         print(f"✅ Batch link: {batch_link}")
 
-        _drain_queue(storage_bot_queue)
+        _drain_queue(queue)
         await safe_send_message(storage_bot, "/shortner")
-        ack3 = await wait_for_storage_message(timeout=STORAGE_ACK_TIMEOUT)
+        ack3 = await wait_for_storage_message(storage_bot, timeout=STORAGE_ACK_TIMEOUT)
         if ack3 is None:
             print("❌ /shortner ka ack nahi aaya — lock release")
-            return False
+            return None
 
         await safe_send_message(storage_bot, batch_link)
 
         print("⏳ Short link ka event-driven wait...")
-        short_link = await wait_for_storage_link(timeout=STORAGE_LINK_TIMEOUT, label="shortner ")
+        short_link = await wait_for_storage_link(
+            storage_bot, timeout=STORAGE_LINK_TIMEOUT, label="shortner "
+        )
         if not short_link:
             print("❌ Short link nahi mila — lock release")
-            return False
+            return None
         print(f"✅ Short link: {short_link}")
-
-        async with staging_lock:
-            new_caption = refs["caption"].replace(old_link, short_link)
-
-            if new_caption == refs["caption"]:
-                print(f"⚠️ Link replace nahi hua: {old_link}")
-                return True
-
-            try:
-                cap_text, cap_ents = build_caption(new_caption)
-                await client.edit_message(
-                    staging_channel,
-                    refs["msg_id"],
-                    cap_text,
-                    formatting_entities=cap_ents,
-                )
-                refs["caption"] = new_caption
-                print(f"✅ Staging updated: {old_link[:40]} → {short_link[:40]}")
-            except Exception as e:
-                print(f"Edit error: {e}")
-                return False
-
-        print("🔓 storage_bot_lock release")
-        return True
-
-
-# ══════════════════════════════════════════════
-#  MARK FAILED LINK (❌ in staging caption)
-# ══════════════════════════════════════════════
-def _mark_link_failed_in_caption(caption: str, old_link: str) -> str:
-    lines = caption.splitlines()
-
-    target_idx = None
-    for i, line in enumerate(lines):
-        if old_link in line:
-            target_idx = i
-            break
-    if target_idx is None:
-        return caption
-
-    mark_idx = target_idx
-    for j in range(target_idx - 1, max(target_idx - 4, -1), -1):
-        if lines[j].strip():
-            mark_idx = j
-            break
-
-    if not lines[mark_idx].strip().startswith("❌"):
-        lines[mark_idx] = "❌ " + lines[mark_idx]
-
-    return "\n".join(lines)
-
-
-async def mark_link_failed(old_link: str, refs: dict, staging_lock: asyncio.Lock):
-    async with staging_lock:
-        new_caption = _mark_link_failed_in_caption(refs["caption"], old_link)
-        if new_caption == refs["caption"]:
-            return
-        try:
-            cap_text, cap_ents = build_caption(new_caption)
-            await client.edit_message(
-                staging_channel,
-                refs["msg_id"],
-                cap_text,
-                formatting_entities=cap_ents,
-            )
-            refs["caption"] = new_caption
-            print(f"❌ Staging mein mark kiya (failed): {old_link[:40]}")
-        except Exception as e:
-            print(f"Mark-failed edit error: {e}")
+        return short_link
 
 
 # ══════════════════════════════════════════════
@@ -942,29 +930,69 @@ def build_caption(caption_md: str):
 
 
 # ══════════════════════════════════════════════
-#  STAGING
+#  STAGING + DESTINATION UPDATES
 # ══════════════════════════════════════════════
 async def post_to_staging(thumb_path: str, caption: str, refs: dict):
     cap_text, cap_ents = build_caption(caption)
     sent = await safe_send_file(
-        staging_channel,
+        refs["staging_channel"],
         file=thumb_path,
         caption=cap_text,
         formatting_entities=cap_ents,
     )
-    refs["msg_id"]  = sent.id
-    refs["caption"] = caption
+    refs["staging_msg_id"] = sent.id
     print(f"✅ Staging post ho gaya (id: {sent.id})")
 
 
-async def forward_to_destination(refs: dict):
-    await safe_forward_messages(
-        destination_channel,
-        refs["msg_id"],
-        staging_channel,
-        drop_author=True,
-    )
-    print("✅ Staging → Destination!")
+def _build_destination_caption(refs: dict) -> str:
+    caption = refs["base_caption"]
+    for _, link in refs["links"]:
+        replacement = refs["link_results"].get(link, PENDING_LINK_TEXT)
+        caption = caption.replace(link, replacement)
+    return caption
+
+
+async def update_destination_link(refs: dict, link: str, short_link: str | None):
+    async with refs["destination_lock"]:
+        refs["link_done"].add(link)
+        if short_link:
+            refs["link_results"][link] = short_link
+
+        first_link = refs["links"][0][1]
+        if refs["destination_msg_id"] is None:
+            if first_link not in refs["link_done"] or not refs["link_results"]:
+                return
+
+            caption = _build_destination_caption(refs)
+            cap_text, cap_ents = build_caption(caption)
+            try:
+                sent = await safe_send_file(
+                    refs["destination_channel"],
+                    file=refs["thumb_path"],
+                    caption=cap_text,
+                    formatting_entities=cap_ents,
+                )
+                refs["destination_msg_id"] = sent.id
+                print(f"✅ Destination post created (id: {sent.id})")
+            except Exception as exc:
+                print(f"❌ Destination post failed: {exc}")
+            return
+
+        if not short_link:
+            return
+
+        caption = _build_destination_caption(refs)
+        cap_text, cap_ents = build_caption(caption)
+        try:
+            await client.edit_message(
+                refs["destination_channel"],
+                refs["destination_msg_id"],
+                cap_text,
+                formatting_entities=cap_ents,
+            )
+            print(f"✅ Destination updated for link: {link[:40]}")
+        except Exception as exc:
+            print(f"❌ Destination update failed for {link[:40]}: {exc}")
 
 
 # ══════════════════════════════════════════════
@@ -1107,7 +1135,6 @@ async def renamer_and_post(
     source_peer,
     thumb_path:      str,
     refs:            dict,
-    staging_lock:    asyncio.Lock,
 ):
     renamer_idx = await get_free_renamer_idx()
     print(f"🤖 {label} → Renamer #{renamer_idx+1} mila, shuru...")
@@ -1118,21 +1145,45 @@ async def renamer_and_post(
         )
         if not group_msgs:
             print(f"❌ {label} — group msgs nahi mile")
-            await mark_link_failed(link, refs, staging_lock)
+            await update_destination_link(refs, link, None)
             return
 
-        success = await batch_shorten_and_update(group_msgs, link, refs, staging_lock)
-        if success:
+        short_link = await batch_shorten_and_update(group_msgs, refs["storage_bot"])
+        if short_link:
+            await update_destination_link(refs, link, short_link)
             print(f"✅ {label} pura hua!")
         else:
             print(f"❌ {label} batch/shorten fail")
-            await mark_link_failed(link, refs, staging_lock)
+            await update_destination_link(refs, link, None)
 
     except Exception as e:
         print(f"❌ {label} unexpected error: {e}")
-        await mark_link_failed(link, refs, staging_lock)
+        await update_destination_link(refs, link, None)
     finally:
         release_renamer(renamer_idx)
+
+
+async def process_link(
+    link: str,
+    link_index: int,
+    label: str,
+    thumb_path: str,
+    refs: dict,
+):
+    collected_files, source_peer = await bypass_and_collect(link, link_index, label)
+    if not collected_files:
+        await update_destination_link(refs, link, None)
+        return
+
+    await renamer_and_post(
+        link,
+        link_index,
+        label,
+        collected_files,
+        source_peer,
+        thumb_path,
+        refs,
+    )
 
 
 # ══════════════════════════════════════════════
@@ -1142,6 +1193,10 @@ async def process_post(event):
     try:
         msg  = event.message
         text = msg.text or ""
+        route = channel_routes.get(event.chat_id)
+        if route is None:
+            print(f"No channel routing configured for source {event.chat_id} — skip")
+            return
 
         links = extract_links(text)
         print(f"\nLinks extracted: {links}")
@@ -1158,50 +1213,29 @@ async def process_post(event):
         edited_text = edit_caption(text)
 
         refs = {
-            "msg_id":     None,
-            "caption":    None,
+            "staging_channel": route["staging_channel"],
+            "destination_channel": route["destination_channel"],
+            "storage_bot": route["storage_bot"],
+            "staging_msg_id": None,
+            "destination_msg_id": None,
+            "base_caption": edited_text,
             "thumb_path": thumb_path,
+            "links": links,
+            "link_results": {},
+            "link_done": set(),
+            "destination_lock": asyncio.Lock(),
         }
-
-        staging_lock = asyncio.Lock()
 
         await post_to_staging(thumb_path, edited_text, refs)
 
         print(f"📋 Links to process ({len(links)}): {[lbl for lbl, _ in links]}")
 
-        # ══ STEP 1: Bypass + Files — SEQUENTIAL ══
-        collected = {}
         for idx, (label, url) in enumerate(links, start=1):
-            f, b = await bypass_and_collect(url, idx, label)
-            collected[idx] = (f, b)
-            if not f:
-                await mark_link_failed(url, refs, staging_lock)
-
-        # ══ STEP 2: Renamer tasks — PARALLEL ═════
-        tasks = []
-        for idx, (label, url) in enumerate(links, start=1):
-            f, b = collected.get(idx, (None, None))
-            if f:
-                task = asyncio.create_task(
-                    renamer_and_post(
-                        url,
-                        idx,
-                        label,
-                        f, b,
-                        thumb_path,
-                        refs,
-                        staging_lock,
-                    )
-                )
-                tasks.append(task)
-
-        if tasks:
-            await asyncio.gather(*tasks)
+            await process_link(url, idx, label, thumb_path, refs)
 
         print(f"\n{'═'*50}")
         print("✅ Saari links done!")
 
-        await forward_to_destination(refs)
         cleanup_image(thumb_path)
 
         print("✅ Sab kuch ho gaya!")
@@ -1239,9 +1273,12 @@ async def queue_worker():
 @client.on(events.NewMessage(chats=source_channels))
 async def handler(event):
     msg = event.message
-    if msg.id in processed:
+    if not msg.photo or not msg.text:
         return
-    processed.add(msg.id)
+    key = (event.chat_id, msg.id)
+    if key in processed:
+        return
+    processed.add(key)
     print(f"📥 Naya post (id: {msg.id}) | Queue: {post_queue.qsize() + 1}")
     await post_queue.put(event)
 

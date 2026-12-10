@@ -1,0 +1,14 @@
+[
+  {
+    "source_channel": -1001111111111,
+    "destination_channel": -1002222222222,
+    "staging_channel": -1003333333333,
+    "storage_bot": "storage_bot_one"
+  },
+  {
+    "source_channel": -1004444444444,
+    "destination_channel": -1005555555555,
+    "staging_channel": -1006666666666,
+    "storage_bot": "storage_bot_two"
+  }
+]

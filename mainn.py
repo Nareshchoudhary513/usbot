@@ -32,7 +32,6 @@ from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, BotResponseTimeoutError
 from telethon.extensions import markdown as tg_markdown
 from telethon.sessions import StringSession
-from telethon.tl.types import MessageEntityBlockquote
 from PIL import Image
 from playwright.async_api import async_playwright
 
@@ -99,6 +98,31 @@ def _load_channel_routes(config_path: Path) -> dict[int, dict]:
         route["storage_bot"] = storage_bot.strip().lstrip("@")
         if not route["storage_bot"]:
             raise ValueError(f"Channel route {index} storage_bot username cannot be empty")
+
+        after_post = entry.get("after_post", [])
+        if not isinstance(after_post, list):
+            raise ValueError(f"Channel route {index} after_post must be a list")
+        route["after_post"] = []
+        for extra_index, extra in enumerate(after_post, start=1):
+            if not isinstance(extra, dict):
+                raise ValueError(
+                    f"Channel route {index} after_post item {extra_index} must be an object"
+                )
+            from_channel = extra.get("from_channel")
+            message_id = extra.get("message_id")
+            if type(from_channel) is not int:
+                raise ValueError(
+                    f"Channel route {index} after_post item {extra_index} "
+                    "from_channel must be an integer ID"
+                )
+            if type(message_id) is not int or message_id <= 0:
+                raise ValueError(
+                    f"Channel route {index} after_post item {extra_index} "
+                    "message_id must be a positive integer"
+                )
+            route["after_post"].append(
+                {"from_channel": from_channel, "message_id": message_id}
+            )
 
         source = route["source_channel"]
         if source in routes:
@@ -518,12 +542,6 @@ def edit_caption(text: str) -> str:
     while cleaned and not cleaned[-1].strip():
         cleaned.pop()
 
-    first_line_idx = next((i for i, l in enumerate(cleaned) if l.strip()), None)
-    if first_line_idx is not None:
-        first_line = cleaned[first_line_idx].strip()
-        cleaned[first_line_idx] = f'**{first_line}**'
-        cleaned.insert(first_line_idx + 1, '')
-
     cleaned.append('')
     cleaned.append(f'🔗 **HOW TO DOWNLOAD BY LINK:** [CLICK HERE]({HOW_TO_LINK})')
 
@@ -914,19 +932,10 @@ async def batch_shorten_and_update(
 
 
 # ══════════════════════════════════════════════
-#  CAPTION -> (text, entities) WITH BLOCKQUOTE
+#  CAPTION -> (text, entities)
 # ══════════════════════════════════════════════
 def build_caption(caption_md: str):
-    text, entities = tg_markdown.parse(caption_md)
-    entities = list(entities)
-    offset = 0
-    for ln in text.split("\n"):
-        if ln.strip():
-            length = len(ln.rstrip().encode("utf-16-le")) // 2
-            entities.append(MessageEntityBlockquote(offset=offset, length=length))
-            break
-        offset += len(ln.encode("utf-16-le")) // 2 + 1
-    return text, entities
+    return tg_markdown.parse(caption_md)
 
 
 # ══════════════════════════════════════════════
@@ -1085,6 +1094,20 @@ def cleanup_image(path: str):
         pass
 
 
+async def forward_after_post_messages(refs: dict):
+    for index, message in enumerate(refs["after_post"], start=1):
+        try:
+            await safe_forward_messages(
+                refs["destination_channel"],
+                message["message_id"],
+                message["from_channel"],
+                drop_author=True,
+            )
+            print(f"✅ After-post message {index} forwarded")
+        except Exception as exc:
+            print(f"❌ After-post message {index} forward failed: {exc}")
+
+
 # ══════════════════════════════════════════════
 #  STEP 1 — BYPASS + FILES COLLECT
 # ══════════════════════════════════════════════
@@ -1210,12 +1233,14 @@ async def process_post(event):
             print("Image nahi mili — skip")
             return
 
-        edited_text = edit_caption(text)
+        source_markdown = tg_markdown.unparse(text, msg.entities or [])
+        edited_text = edit_caption(source_markdown)
 
         refs = {
             "staging_channel": route["staging_channel"],
             "destination_channel": route["destination_channel"],
             "storage_bot": route["storage_bot"],
+            "after_post": route["after_post"],
             "staging_msg_id": None,
             "destination_msg_id": None,
             "base_caption": edited_text,
@@ -1232,6 +1257,8 @@ async def process_post(event):
 
         for idx, (label, url) in enumerate(links, start=1):
             await process_link(url, idx, label, thumb_path, refs)
+
+        await forward_after_post_messages(refs)
 
         print(f"\n{'═'*50}")
         print("✅ Saari links done!")

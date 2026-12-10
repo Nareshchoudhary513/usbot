@@ -38,9 +38,20 @@ Put global settings and credentials such as `API_ID`, `API_HASH`, `FILE_GROUP`, 
 
 Each object is one fixed route: its source always uses the destination, staging channel, and storage bot in that same object. To add or change a channel mapping, edit only `channels.json`; use integer Telegram IDs (not quoted strings) and the storage bot username with or without `@`. Repeated destination, staging, or storage values are allowed when intentionally shared. `channels.json` is ignored by Git so your real channel routes are not published. Copy `channels.example.json` as a starting template.
 
-`RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer, for example `RENAMERS=[{"bot":"renamer_one","output_ch":-1001234567890}]`. For Railway, set the global environment variables under the service’s **Variables** page and include `channels.json` in the deployed project files.
+Optionally add an `after_post` list to a route to forward existing Telegram messages to that route’s destination after all links finish (successful or failed). Each list item has a `from_channel` ID and `message_id`; list order is send order. Use the sticker message first and text message second when you want both:
 
-Up to two source posts are processed in parallel, with each post’s links handled in order. Each post is staged immediately; its destination post appears once the first source link has completed, with unfinished links marked “⏳ Coming soon...”. The destination caption is edited as further links complete. Relative logo and session paths are resolved from the project directory.
+```json
+"after_post": [
+  {"from_channel": -1007777777777, "message_id": 123},
+  {"from_channel": -1007777777777, "message_id": 124}
+]
+```
+
+Add this field inside that route’s object. Omit it or set it to `[]` for no extras; include one item to forward only one message. The account running the bot must be able to access the messages being forwarded.
+
+`RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer, for example `RENAMERS=[{"bot":"renamer_one","output_ch":-1001234567890}]`. On Railway, set the global variables and `CHANNELS_JSON` under the service’s **Variables** page.
+
+Up to two source posts are processed in parallel, with each post’s links handled in order. Each post is staged immediately; its destination post appears once the first source link has completed, with unfinished links marked “⏳ Coming soon...”. The destination caption is edited as further links complete. Source bold, italic, code, and strikethrough formatting is retained in the captions. Relative logo and session paths are resolved from the project directory.
 
 For Railway, generate a Telethon StringSession on your own computer. Put `API_ID` and `API_HASH` in a local `.env`, install the requirements, then run:
 

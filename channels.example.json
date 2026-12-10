@@ -3,12 +3,20 @@
     "source_channel": -1001111111111,
     "destination_channel": -1002222222222,
     "staging_channel": -1003333333333,
-    "storage_bot": "storage_bot_one"
+    "storage_bot": "storage_bot_one",
+    "after_post": [
+  {"from_channel": -100578067716, "message_id": 2},
+  {"from_channel": -1005767716, "message_id": 3}
+]
   },
   {
     "source_channel": -1004444444444,
     "destination_channel": -1005555555555,
     "staging_channel": -1006666666666,
-    "storage_bot": "storage_bot_two"
+    "storage_bot": "storage_bot_two",
+    "after_post": [
+  {"from_channel": -10057807716, "message_id": 2},
+  {"from_channel": -100576, "message_id": 3}
+]
   }
 ]

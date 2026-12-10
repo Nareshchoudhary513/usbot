@@ -32,6 +32,7 @@ from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, BotResponseTimeoutError
 from telethon.extensions import markdown as tg_markdown
 from telethon.sessions import StringSession
+from telethon.tl.types import MessageEntityBlockquote
 from PIL import Image
 from playwright.async_api import async_playwright
 
@@ -544,6 +545,12 @@ def edit_caption(text: str) -> str:
     while cleaned and not cleaned[-1].strip():
         cleaned.pop()
 
+    first_line_idx = next((i for i, line in enumerate(cleaned) if line.strip()), None)
+    if first_line_idx is not None:
+        first_line = cleaned[first_line_idx].strip()
+        cleaned[first_line_idx] = f'**{first_line}**'
+        cleaned.insert(first_line_idx + 1, '')
+
     cleaned.append('')
     cleaned.append(f'🔗 **HOW TO DOWNLOAD BY LINK:** [CLICK HERE]({HOW_TO_LINK})')
 
@@ -934,10 +941,19 @@ async def batch_shorten_and_update(
 
 
 # ══════════════════════════════════════════════
-#  CAPTION -> (text, entities)
+#  CAPTION -> (text, entities) WITH BLOCKQUOTE
 # ══════════════════════════════════════════════
 def build_caption(caption_md: str):
-    return tg_markdown.parse(caption_md)
+    text, entities = tg_markdown.parse(caption_md)
+    entities = list(entities)
+    offset = 0
+    for line in text.split("\n"):
+        if line.strip():
+            length = len(line.rstrip().encode("utf-16-le")) // 2
+            entities.append(MessageEntityBlockquote(offset=offset, length=length))
+            break
+        offset += len(line.encode("utf-16-le")) // 2 + 1
+    return text, entities
 
 
 # ══════════════════════════════════════════════
@@ -1233,8 +1249,7 @@ async def process_post(event):
             print(f"No channel routing configured for source {event.chat_id} — skip")
             return
 
-        source_markdown = tg_markdown.unparse(text, msg.entities or [])
-        links = extract_links(source_markdown)
+        links = extract_links(text)
         print(f"\nLinks extracted: {links}")
 
         if not links:
@@ -1246,7 +1261,7 @@ async def process_post(event):
             print("Image nahi mili — skip")
             return
 
-        edited_text = edit_caption(source_markdown)
+        edited_text = edit_caption(text)
 
         refs = {
             "staging_channel": route["staging_channel"],

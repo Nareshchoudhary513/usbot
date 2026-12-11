@@ -32,7 +32,12 @@ from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, BotResponseTimeoutError
 from telethon.extensions import markdown as tg_markdown
 from telethon.sessions import StringSession
-from telethon.tl.types import MessageEntityBlockquote, MessageEntityBold
+from telethon.tl.types import (
+    MessageEntityBlockquote,
+    MessageEntityBold,
+    MessageEntityTextUrl,
+    MessageEntityUrl,
+)
 from PIL import Image
 from playwright.async_api import async_playwright
 
@@ -1042,11 +1047,46 @@ def build_caption(caption_md: str):
 
 def build_bold_caption(caption_md: str):
     caption_md = re.sub(r"\*+", "", caption_md)
-    text, entities = build_caption(caption_md)
-    entities = [entity for entity in entities if not isinstance(entity, MessageEntityBold)]
+    link_entities = []
+    parts = []
+    cursor = 0
+    offset = 0
+    markdown_link = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+
+    for match in markdown_link.finditer(caption_md):
+        prefix = caption_md[cursor:match.start()]
+        label = match.group(1)
+        parts.extend((prefix, label))
+        offset += len(prefix.encode("utf-16-le")) // 2
+        link_length = len(label.encode("utf-16-le")) // 2
+        link_entities.append(
+            MessageEntityTextUrl(
+                offset=offset,
+                length=link_length,
+                url=match.group(2),
+            )
+        )
+        offset += link_length
+        cursor = match.end()
+
+    parts.append(caption_md[cursor:])
+    text = "".join(parts)
+
+    for match in re.finditer(r"https?://[^\s\)\]\}]+", text):
+        start = len(text[:match.start()].encode("utf-16-le")) // 2
+        length = len(match.group(0).encode("utf-16-le")) // 2
+        if any(
+            entity.offset <= start < entity.offset + entity.length
+            for entity in link_entities
+        ):
+            continue
+        link_entities.append(MessageEntityUrl(offset=start, length=length))
+
+    entities = link_entities
     if text:
         length = len(text.encode("utf-16-le")) // 2
         entities.append(MessageEntityBold(offset=0, length=length))
+    entities.sort(key=lambda entity: (entity.offset, -entity.length))
     return text, entities
 
 

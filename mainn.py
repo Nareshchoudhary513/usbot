@@ -1106,9 +1106,7 @@ def build_caption(
         line_text = line.rstrip("\r\n").rstrip()
         if line_text.strip():
             is_quality_item = "🔰" in line_text
-            is_first_quote = first_nonempty_line and not (
-                quote_quality_lines and is_quality_item
-            )
+            is_first_quote = first_nonempty_line
             is_special_quality_quote = (
                 quote_quality_lines
                 and not is_quality_item

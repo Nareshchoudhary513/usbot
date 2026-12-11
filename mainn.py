@@ -216,8 +216,8 @@ LOGO_PADDING    = 20
 FILE_POLL_INTERVAL = 5
 FILE_WAIT_TIMEOUT  = 60
 RENAMER_TIMEOUT    = 7200
-RENAMER_THUMB_ACK_TIMEOUT = 15
-RENAMER_THUMB_RETRY_INTERVAL = 60
+RENAMER_ACK_TIMEOUT = 15
+RENAMER_ACK_RETRY_INTERVAL = 60
 HOW_TO_LINK        = os.getenv("HOW_TO_LINK", "https://t.me/howtoopenlinkslucifer/29").strip()
 PENDING_LINK_TEXT  = "⏳ Coming soon..."
 
@@ -245,6 +245,7 @@ telegram_session = (
 client           = TelegramClient(telegram_session, api_id, api_hash)
 processed        = set()
 renamer_events   = [asyncio.Event() for _ in RENAMERS]
+renamer_clearall_events = [asyncio.Event() for _ in RENAMERS]
 renamer_thumb_events = [asyncio.Event() for _ in RENAMERS]
 renamer_queue_events = [asyncio.Event() for _ in RENAMERS]
 file_group_lock  = asyncio.Lock()
@@ -472,6 +473,14 @@ async def _handle_renamer_event(event):
         return
 
     text = event.message.text or ""
+    if re.search(
+        r"\bsuccess:\s*user\s+data\s+cleared\."
+        r"|\bnotice:\s*no\s+user\s+data\s+found\s+to\s+clear\.",
+        text,
+        re.IGNORECASE,
+    ):
+        print(f"✅ Renamer #{idx+1} confirmed /clearall")
+        renamer_clearall_events[idx].set()
     if re.search(r"thumbnail\s+saved\s+successfully", text, re.IGNORECASE):
         print(f"✅ Renamer #{idx+1} thumbnail saved")
         renamer_thumb_events[idx].set()
@@ -511,6 +520,19 @@ def _is_sample_video_link_line(lines: list[str], index: int) -> bool:
         if not lines[previous].strip():
             continue
         return "sample video" in lines[previous].lower()
+    return False
+
+
+def _is_simple_video_link_line(lines: list[str], index: int) -> bool:
+    line = lines[index]
+    if "simple video" in line.lower():
+        return True
+    if not re.search(r"https?://", line):
+        return False
+    for previous in range(index - 1, -1, -1):
+        if not lines[previous].strip():
+            continue
+        return "simple video" in lines[previous].lower()
     return False
 
 
@@ -804,6 +826,32 @@ async def collect_files_from_bot(tg_url: str) -> tuple[list, object] | tuple[Non
 #  RENAMER KO BHEJO + WAIT + COLLECT
 #  (bot_username param ab log_channel bhi ho sakta hai)
 # ══════════════════════════════════════════════
+async def _send_renamer_clearall_until_ack(renamer_idx: int, r_bot: str):
+    clearall_ev = renamer_clearall_events[renamer_idx]
+    while True:
+        clearall_ev.clear()
+        await safe_send_message(r_bot, "/clearall")
+        try:
+            await asyncio.wait_for(clearall_ev.wait(), timeout=RENAMER_ACK_TIMEOUT)
+            print(f"✅ Renamer #{renamer_idx+1} confirmed /clearall")
+            return
+        except asyncio.TimeoutError:
+            print(
+                f"⚠️ Renamer #{renamer_idx+1} did not confirm /clearall within "
+                f"{RENAMER_ACK_TIMEOUT}s; retrying in "
+                f"{RENAMER_ACK_RETRY_INTERVAL}s"
+            )
+
+        try:
+            await asyncio.wait_for(
+                clearall_ev.wait(), timeout=RENAMER_ACK_RETRY_INTERVAL
+            )
+            print(f"✅ Renamer #{renamer_idx+1} confirmed /clearall")
+            return
+        except asyncio.TimeoutError:
+            continue
+
+
 async def _send_renamer_thumb_until_ack(renamer_idx: int, r_bot: str, image_id: int):
     thumb_ev = renamer_thumb_events[renamer_idx]
     thumb_ev.clear()
@@ -811,20 +859,20 @@ async def _send_renamer_thumb_until_ack(renamer_idx: int, r_bot: str, image_id: 
         await safe_send_message(r_bot, "/thumb", reply_to=image_id)
         try:
             await asyncio.wait_for(
-                thumb_ev.wait(), timeout=RENAMER_THUMB_ACK_TIMEOUT
+                thumb_ev.wait(), timeout=RENAMER_ACK_TIMEOUT
             )
             print(f"✅ Renamer #{renamer_idx+1} confirmed thumbnail saved")
             return
         except asyncio.TimeoutError:
             print(
                 f"⚠️ Renamer #{renamer_idx+1} did not confirm /thumb within "
-                f"{RENAMER_THUMB_ACK_TIMEOUT}s; retrying in "
-                f"{RENAMER_THUMB_RETRY_INTERVAL}s"
+                f"{RENAMER_ACK_TIMEOUT}s; retrying in "
+                f"{RENAMER_ACK_RETRY_INTERVAL}s"
             )
 
         try:
             await asyncio.wait_for(
-                thumb_ev.wait(), timeout=RENAMER_THUMB_RETRY_INTERVAL
+                thumb_ev.wait(), timeout=RENAMER_ACK_RETRY_INTERVAL
             )
             print(f"✅ Renamer #{renamer_idx+1} confirmed thumbnail saved")
             return
@@ -846,6 +894,8 @@ async def send_to_renamer_and_collect(
 
     out_msgs    = await client.get_messages(r_out, limit=1)
     out_last_id = out_msgs[0].id if out_msgs else 0
+
+    await _send_renamer_clearall_until_ack(renamer_idx, r_bot)
 
     sent_img = await safe_send_file(r_bot, file=thumb_path)
     await asyncio.sleep(2)
@@ -1027,7 +1077,12 @@ async def batch_shorten_and_update(
 # ══════════════════════════════════════════════
 #  CAPTION -> (text, entities) WITH BLOCKQUOTE
 # ══════════════════════════════════════════════
-def build_caption(caption_md: str, *, bold_lines: bool = False):
+def build_caption(
+    caption_md: str,
+    *,
+    bold_lines: bool = False,
+    quote_combined_quality_line: bool = False,
+):
     text, entities = tg_markdown.parse(caption_md)
     entities = list(entities)
     if bold_lines:
@@ -1043,18 +1098,31 @@ def build_caption(caption_md: str, *, bold_lines: bool = False):
             offset += len(line.encode("utf-16-le")) // 2
 
     offset = 0
-    for line in text.split("\n"):
-        if line.strip():
-            length = len(line.rstrip().encode("utf-16-le")) // 2
-            entities.append(MessageEntityBlockquote(offset=offset, length=length))
-            break
-        offset += len(line.encode("utf-16-le")) // 2 + 1
+    first_nonempty_line = True
+    combined_10bit_pattern = re.compile(
+        r"(?=.*\b10[\s-]*bit\b)(?=.*\bcombined\s+files?\b)", re.IGNORECASE
+    )
+    for line in text.splitlines(keepends=True):
+        line_text = line.rstrip("\r\n").rstrip()
+        if line_text.strip():
+            if first_nonempty_line or (
+                quote_combined_quality_line
+                and combined_10bit_pattern.search(line_text)
+            ):
+                length = len(line_text.encode("utf-16-le")) // 2
+                entities.append(MessageEntityBlockquote(offset=offset, length=length))
+            first_nonempty_line = False
+        offset += len(line.encode("utf-16-le")) // 2
     return text, entities
 
 
 # ══════════════════════════════════════════════
 #  STAGING + DESTINATION UPDATES
 # ══════════════════════════════════════════════
+def _normalize_caption_spacing(caption: str) -> str:
+    return re.sub(r"(?:\r?\n[ \t]*){3,}", "\n\n", caption)
+
+
 async def post_to_staging(thumb_path: str, caption: str, refs: dict):
     cap_text, cap_ents = build_caption(caption)
     sent = await safe_send_file(
@@ -1068,7 +1136,7 @@ async def post_to_staging(thumb_path: str, caption: str, refs: dict):
 
 
 def _build_destination_caption(refs: dict) -> str:
-    caption = refs["base_caption"]
+    caption = _normalize_caption_spacing(refs["base_caption"])
     replacements = {}
     for _, link in refs["links"]:
         replacements[link] = refs["link_results"].get(link, PENDING_LINK_TEXT)
@@ -1091,6 +1159,7 @@ def _split_notification_caption(source_caption: str) -> tuple[str, str]:
         line
         for index, line in enumerate(lines)
         if not _is_sample_video_link_line(lines, index)
+        and not _is_simple_video_link_line(lines, index)
     ]
     quality_pattern = re.compile(
         r"(?<!\w)(?:144p|240p|360p|480p|720p|1080p|1440p|2160p|4k)(?!\w)",
@@ -1145,11 +1214,12 @@ def _build_notification_caption(refs: dict) -> str:
             "{destination_link}\n"
             "{destination_link}"
         )
-    return (
+    caption = (
         template.replace("{caption_prefix}", caption_prefix)
         .replace("{qualities}", qualities)
         .replace("{destination_link}", refs["destination_link"])
     )
+    return _normalize_caption_spacing(caption)
 
 
 async def post_destination_notification(refs: dict):
@@ -1176,17 +1246,17 @@ async def post_destination_notification(refs: dict):
 
 async def update_destination_link(refs: dict, link: str, short_link: str | None):
     async with refs["destination_lock"]:
-        refs["link_done"].add(link)
         if short_link:
             refs["link_results"][link] = short_link
 
-        first_link = refs["links"][0][1]
         if refs["destination_msg_id"] is None:
-            if first_link not in refs["link_done"] or not refs["link_results"]:
+            if not short_link:
                 return
 
             caption = _build_destination_caption(refs)
-            cap_text, cap_ents = build_caption(caption, bold_lines=True)
+            cap_text, cap_ents = build_caption(
+                caption, bold_lines=True, quote_combined_quality_line=True
+            )
             try:
                 sent = await safe_send_file(
                     refs["destination_channel"],
@@ -1205,7 +1275,9 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
             return
 
         caption = _build_destination_caption(refs)
-        cap_text, cap_ents = build_caption(caption, bold_lines=True)
+        cap_text, cap_ents = build_caption(
+            caption, bold_lines=True, quote_combined_quality_line=True
+        )
         try:
             await client.edit_message(
                 refs["destination_channel"],
@@ -1465,7 +1537,6 @@ async def process_post(event):
             "thumb_path": thumb_path,
             "links": links,
             "link_results": {},
-            "link_done": set(),
             "destination_lock": asyncio.Lock(),
         }
 
@@ -1473,16 +1544,11 @@ async def process_post(event):
 
         print(f"📋 Links to process ({len(links)}): {[lbl for lbl, _ in links]}")
 
-        link_results = await asyncio.gather(
-            *(
-                process_link(url, idx, label, thumb_path, refs)
-                for idx, (label, url) in enumerate(links, start=1)
-            ),
-            return_exceptions=True,
-        )
-        for (label, url), result in zip(links, link_results):
-            if isinstance(result, Exception):
-                print(f"❌ {label} link task failed: {result}")
+        for idx, (label, url) in enumerate(links, start=1):
+            try:
+                await process_link(url, idx, label, thumb_path, refs)
+            except Exception as exc:
+                print(f"❌ {label} link task failed: {exc}")
                 await update_destination_link(refs, url, None)
 
         await forward_after_post_messages(refs)

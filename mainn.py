@@ -1094,7 +1094,7 @@ def build_bold_caption(caption_md: str):
 #  STAGING + DESTINATION UPDATES
 # ══════════════════════════════════════════════
 async def post_to_staging(thumb_path: str, caption: str, refs: dict):
-    cap_text, cap_ents = build_caption(caption)
+    cap_text, cap_ents = build_bold_caption(caption)
     sent = await safe_send_file(
         refs["staging_channel"],
         file=thumb_path,

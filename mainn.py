@@ -1158,7 +1158,7 @@ async def post_destination_notification(refs: dict):
         return
 
     caption = _build_notification_caption(refs)
-    cap_text, cap_ents = build_caption(caption)
+    cap_text, cap_ents = build_caption(caption, bold_lines=True)
     try:
         sent = await safe_send_file(
             notification_channel,

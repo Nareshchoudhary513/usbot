@@ -49,7 +49,7 @@ Optionally add an `after_post` list to a route to forward existing Telegram mess
 
 Add this field inside that route’s object. Omit it or set it to `[]` for no extras; include one item to forward only one message. The account running the bot must be able to access the messages being forwarded.
 
-Optionally add `notification_channel` to a route to post a redirect announcement with the same thumbnail photo after the destination post is created. The channel can be a public or private Telegram channel the bot account can publish to. The notification caption preserves the source caption text up to the first quality line (excluding the “Sample Video” section), replaces the rest with a compact quality summary and “COMPLETE EPISODES” section, and appends the manually configured `destination_link` twice. A custom `notification_template` can use `{caption_prefix}`, `{qualities}`, and `{destination_link}`.
+Optionally add `notification_channel` to a route to post a redirect announcement with the same thumbnail photo after the destination post is created. The channel can be a public or private Telegram channel the bot account can publish to. The notification caption preserves the source caption text up to the first quality line (excluding the “Sample Video” section), replaces the rest with a compact quality summary and “COMPLETE EPISODES” section, appends the manually configured `destination_link` twice, and bolds each non-empty line. A custom `notification_template` can use `{caption_prefix}`, `{qualities}`, and `{destination_link}`.
 
 ```json
 "notification_channel": -1007777777777,

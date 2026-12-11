@@ -253,7 +253,7 @@ file_group_lock  = asyncio.Lock()
 bypass_pending: dict[str, asyncio.Future] = {}
 
 renamer_busy = [False for _ in RENAMERS]
-renamer_lock = asyncio.Lock()
+renamer_available = asyncio.Condition()
 
 bypass_bot_lock  = asyncio.Lock()
 file_bot_lock    = asyncio.Lock()
@@ -266,19 +266,21 @@ storage_bot_queues = {bot.lower(): asyncio.Queue() for bot in set(storage_bots)}
 
 
 async def get_free_renamer_idx() -> int:
-    while True:
-        async with renamer_lock:
+    async with renamer_available:
+        while True:
             for i, busy in enumerate(renamer_busy):
                 if not busy:
                     renamer_busy[i] = True
                     print(f"🟢 Renamer #{i+1} acquired")
                     return i
-        await asyncio.sleep(1)
+            await renamer_available.wait()
 
 
-def release_renamer(idx: int):
-    renamer_busy[idx] = False
-    print(f"🔓 Renamer #{idx+1} released")
+async def release_renamer(idx: int):
+    async with renamer_available:
+        renamer_busy[idx] = False
+        print(f"🔓 Renamer #{idx+1} released")
+        renamer_available.notify(1)
 
 
 # ══════════════════════════════════════════════
@@ -1456,11 +1458,19 @@ async def renamer_and_post(
         group_msgs = await send_to_renamer_and_collect(
             collected_files, source_peer, thumb_path, renamer_idx
         )
-        if not group_msgs:
-            print(f"❌ {label} — group msgs nahi mile")
-            await update_destination_link(refs, link, None)
-            return
+    except Exception as e:
+        print(f"❌ {label} renamer error: {e}")
+        await update_destination_link(refs, link, None)
+        return
+    finally:
+        await release_renamer(renamer_idx)
 
+    if not group_msgs:
+        print(f"❌ {label} — group msgs nahi mile")
+        await update_destination_link(refs, link, None)
+        return
+
+    try:
         short_link = await batch_shorten_and_update(group_msgs, refs["storage_bot"])
         if short_link:
             await update_destination_link(refs, link, short_link)
@@ -1470,10 +1480,8 @@ async def renamer_and_post(
             await update_destination_link(refs, link, None)
 
     except Exception as e:
-        print(f"❌ {label} unexpected error: {e}")
+        print(f"❌ {label} batch/shorten error: {e}")
         await update_destination_link(refs, link, None)
-    finally:
-        release_renamer(renamer_idx)
 
 
 async def process_link(
@@ -1548,12 +1556,22 @@ async def process_post(event):
 
         print(f"📋 Links to process ({len(links)}): {[lbl for lbl, _ in links]}")
 
-        for idx, (label, url) in enumerate(links, start=1):
+        async def process_link_safely(idx: int, label: str, url: str):
             try:
                 await process_link(url, idx, label, thumb_path, refs)
             except Exception as exc:
                 print(f"❌ {label} link task failed: {exc}")
-                await update_destination_link(refs, url, None)
+                try:
+                    await update_destination_link(refs, url, None)
+                except Exception as update_exc:
+                    print(f"❌ {label} destination update failed: {update_exc}")
+
+        await asyncio.gather(
+            *(
+                process_link_safely(idx, label, url)
+                for idx, (label, url) in enumerate(links, start=1)
+            )
+        )
 
         await forward_after_post_messages(refs)
 

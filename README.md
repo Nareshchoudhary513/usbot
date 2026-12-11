@@ -49,6 +49,21 @@ Optionally add an `after_post` list to a route to forward existing Telegram mess
 
 Add this field inside that route’s object. Omit it or set it to `[]` for no extras; include one item to forward only one message. The account running the bot must be able to access the messages being forwarded.
 
+Optionally add `notification_channel` to a route to post a redirect announcement after the destination post is created. The channel can be a public or private Telegram channel the bot account can publish to. Set `notification_template` to customize the caption; supported placeholders are `{title}`, `{qualities}`, and `{destination_link}`. Quality lines are detected from the source caption and linked to the route's manually configured `destination_link`.
+
+```json
+"notification_channel": -1007777777777,
+"notification_template": "**🔰 New Episode Uploaded 🔰**\n\n🎬 {title}\n\n{qualities}\n\n⚜️ Join Below For Early Access👇\n{destination_link}"
+```
+
+Omit `notification_channel` or set it to `null` to disable notifications for that route.
+
+Add `destination_link` to use a manually set private/public Telegram link for this route. The same link is used by `{destination_link}` and by each quality entry in `{qualities}`:
+
+```json
+"destination_link": "https://t.me/c/5886609039/425"
+```
+
 `RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer, for example `RENAMERS=[{"bot":"renamer_one","output_ch":-1001234567890}]`. On Railway, set the global variables and `CHANNELS_JSON` under the service’s **Variables** page.
 
 Up to two source posts are processed in parallel, with each post’s links handled in order. Each post is staged immediately; its destination post appears once the first source link has completed, with unfinished links marked “⏳ Coming soon...”. The destination caption is edited as further links complete. Source bold, italic, code, and strikethrough formatting is retained in the captions. Relative logo and session paths are resolved from the project directory.

@@ -100,6 +100,30 @@ def _load_channel_routes(config_path: Path) -> dict[int, dict]:
         if not route["storage_bot"]:
             raise ValueError(f"Channel route {index} storage_bot username cannot be empty")
 
+        notification_channel = entry.get("notification_channel")
+        if notification_channel is not None and type(notification_channel) is not int:
+            raise ValueError(
+                f"Channel route {index} notification_channel must be an integer ID"
+            )
+        route["notification_channel"] = notification_channel
+
+        notification_template = entry.get("notification_template")
+        if notification_template is not None and not isinstance(notification_template, str):
+            raise ValueError(
+                f"Channel route {index} notification_template must be a string"
+            )
+        route["notification_template"] = notification_template
+
+        destination_link = entry.get("destination_link")
+        if destination_link is not None:
+            if not isinstance(destination_link, str) or not destination_link.strip():
+                raise ValueError(
+                    f"Channel route {index} destination_link must be a non-empty string"
+                )
+        route["destination_link"] = (
+            destination_link.strip() if destination_link is not None else None
+        )
+
         after_post = entry.get("after_post", [])
         if not isinstance(after_post, list):
             raise ValueError(f"Channel route {index} after_post must be a list")
@@ -989,6 +1013,106 @@ def _build_destination_caption(refs: dict) -> str:
     return pattern.sub(lambda match: replacements[match.group(0)], caption)
 
 
+def _get_destination_post_link(channel_id: int, message_id: int) -> str:
+    channel_key = str(channel_id)
+    if channel_key.startswith("-100"):
+        channel_key = channel_key[4:]
+    elif channel_key.startswith("-"):
+        channel_key = channel_key[1:]
+    return f"https://t.me/c/{channel_key}/{message_id}"
+
+
+def _extract_notification_title(source_caption: str) -> str:
+    for line in source_caption.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return re.sub(r"\*{1,2}", "", stripped)
+    return ""
+
+
+def _extract_notification_qualities(source_caption: str) -> str:
+    lines = source_caption.splitlines()
+    quality_lines = []
+    quality_pattern = re.compile(
+        r"(?:480p|720p|1080p|premium qual(?:ity|ities))",
+        re.IGNORECASE,
+    )
+
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not quality_pattern.search(stripped):
+            continue
+
+        label = re.sub(r"https?://\S+", "", stripped).strip()
+        label = re.sub(r"\*{1,2}", "", label).strip(" :")
+        if not label:
+            continue
+
+        for previous in range(index - 1, max(index - 4, -1), -1):
+            previous_label = re.sub(r"\*{1,2}", "", lines[previous].strip()).strip(" :")
+            if previous_label and not re.search(r"https?://", previous_label):
+                if quality_pattern.search(previous_label):
+                    label = previous_label
+                break
+
+        if label and label not in quality_lines:
+            quality_lines.append(label)
+
+    if not quality_lines:
+        return ""
+    return "\n".join(quality_lines)
+
+
+def _build_notification_caption(refs: dict, post_link: str) -> str:
+    title = _extract_notification_title(refs["source_caption"])
+    qualities = _extract_notification_qualities(refs["source_caption"])
+    quality_lines = [
+        f"**{line}**: [OPEN POST]({post_link})"
+        for line in qualities.splitlines()
+        if line
+    ]
+
+    template = refs["notification_template"] or (
+        "**🔰 New Episode Uploaded 🔰**\n\n"
+        "🎬 {title}\n\n"
+        "{qualities}\n\n"
+        "⚜️ Join Below For Early Access👇\n"
+        "{destination_link}"
+    )
+    return (
+        template.replace("{title}", title)
+        .replace("{qualities}", "\n".join(quality_lines))
+        .replace("{destination_link}", f"[OPEN POST]({post_link})")
+    )
+
+
+async def post_destination_notification(refs: dict, message_id: int):
+    notification_channel = refs["notification_channel"]
+    if notification_channel is None:
+        return
+
+    post_link = refs["destination_link"]
+    if post_link is None:
+        post_link = _get_destination_post_link(
+            refs["destination_channel"], message_id
+        )
+    caption = _build_notification_caption(refs, post_link)
+    cap_text, cap_ents = build_caption(caption)
+    try:
+        sent = await safe_send_message(
+            notification_channel,
+            cap_text,
+            formatting_entities=cap_ents,
+        )
+        refs["notification_msg_id"] = sent.id
+        print(
+            f"✅ Notification post sent to {notification_channel} "
+            f"(id: {sent.id}, destination: {post_link})"
+        )
+    except Exception as exc:
+        print(f"❌ Notification post failed: {exc}")
+
+
 async def update_destination_link(refs: dict, link: str, short_link: str | None):
     async with refs["destination_lock"]:
         refs["link_done"].add(link)
@@ -1011,6 +1135,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
                 )
                 refs["destination_msg_id"] = sent.id
                 print(f"✅ Destination post created (id: {sent.id})")
+                await post_destination_notification(refs, sent.id)
             except Exception as exc:
                 print(f"❌ Destination post failed: {exc}")
             return
@@ -1268,8 +1393,13 @@ async def process_post(event):
             "destination_channel": route["destination_channel"],
             "storage_bot": route["storage_bot"],
             "after_post": route["after_post"],
+            "notification_channel": route["notification_channel"],
+            "notification_template": route["notification_template"],
+            "destination_link": route["destination_link"],
             "staging_msg_id": None,
             "destination_msg_id": None,
+            "notification_msg_id": None,
+            "source_caption": text,
             "base_caption": edited_text,
             "thumb_path": thumb_path,
             "links": links,

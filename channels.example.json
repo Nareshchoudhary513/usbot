@@ -4,13 +4,19 @@
     "destination_channel": -1002222222222,
     "staging_channel": -1003333333333,
     "storage_bot": "storage_bot_one",
-    "after_post": []
+    "after_post": [],
+    "notification_channel": -1004444444444,
+    "destination_link": "https://t.me/c/2222222222/123",
+    "notification_template": "**🔰 New Episode Uploaded 🔰**\n\n🎬 {title}\n\n{qualities}\n\n⚜️ Join Below For Early Access👇\n{destination_link}"
   },
   {
     "source_channel": -1004444444444,
     "destination_channel": -1005555555555,
     "staging_channel": -1006666666666,
     "storage_bot": "storage_bot_two",
-    "after_post": []
+    "after_post": [],
+    "notification_channel": null,
+    "destination_link": null,
+    "notification_template": null
   }
 ]

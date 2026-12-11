@@ -123,6 +123,11 @@ def _load_channel_routes(config_path: Path) -> dict[int, dict]:
         route["destination_link"] = (
             destination_link.strip() if destination_link is not None else None
         )
+        if notification_channel is not None and destination_link is None:
+            raise ValueError(
+                f"Channel route {index} must set destination_link when "
+                "notification_channel is configured"
+            )
 
         after_post = entry.get("after_post", [])
         if not isinstance(after_post, list):
@@ -1013,101 +1018,85 @@ def _build_destination_caption(refs: dict) -> str:
     return pattern.sub(lambda match: replacements[match.group(0)], caption)
 
 
-def _get_destination_post_link(channel_id: int, message_id: int) -> str:
-    channel_key = str(channel_id)
-    if channel_key.startswith("-100"):
-        channel_key = channel_key[4:]
-    elif channel_key.startswith("-"):
-        channel_key = channel_key[1:]
-    return f"https://t.me/c/{channel_key}/{message_id}"
-
-
-def _extract_notification_title(source_caption: str) -> str:
-    for line in source_caption.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return re.sub(r"\*{1,2}", "", stripped)
-    return ""
-
-
-def _extract_notification_qualities(source_caption: str) -> str:
+def _split_notification_caption(source_caption: str) -> tuple[str, str]:
     lines = source_caption.splitlines()
-    quality_lines = []
     quality_pattern = re.compile(
-        r"(?:480p|720p|1080p|premium qual(?:ity|ities))",
+        r"(?<!\w)(?:144p|240p|360p|480p|720p|1080p|1440p|2160p|4k)(?!\w)",
         re.IGNORECASE,
     )
-
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if not quality_pattern.search(stripped):
-            continue
-
-        label = re.sub(r"https?://\S+", "", stripped).strip()
-        label = re.sub(r"\*{1,2}", "", label).strip(" :")
-        if not label:
-            continue
-
-        for previous in range(index - 1, max(index - 4, -1), -1):
-            previous_label = re.sub(r"\*{1,2}", "", lines[previous].strip()).strip(" :")
-            if previous_label and not re.search(r"https?://", previous_label):
-                if quality_pattern.search(previous_label):
-                    label = previous_label
-                break
-
-        if label and label not in quality_lines:
-            quality_lines.append(label)
-
-    if not quality_lines:
-        return ""
-    return "\n".join(quality_lines)
-
-
-def _build_notification_caption(refs: dict, post_link: str) -> str:
-    title = _extract_notification_title(refs["source_caption"])
-    qualities = _extract_notification_qualities(refs["source_caption"])
-    quality_lines = [
-        f"**{line}**: [OPEN POST]({post_link})"
-        for line in qualities.splitlines()
-        if line
-    ]
-
-    template = refs["notification_template"] or (
-        "**🔰 New Episode Uploaded 🔰**\n\n"
-        "🎬 {title}\n\n"
-        "{qualities}\n\n"
-        "⚜️ Join Below For Early Access👇\n"
-        "{destination_link}"
+    start_index = next(
+        (index for index, line in enumerate(lines) if quality_pattern.search(line)),
+        len(lines),
     )
+    prefix = "\n".join(lines[:start_index]).rstrip()
+    quality_section = "\n".join(lines[start_index:])
+
+    labels = []
+    label_pattern = re.compile(
+        r"(?<!\w)(?:144p|240p|360p|480p|720p|1080p|1440p|2160p|4k)(?!\w)"
+        r"(?:\s*10\s*bit)?",
+        re.IGNORECASE,
+    )
+    for match in label_pattern.finditer(quality_section):
+        label = re.sub(r"\s+", " ", match.group(0)).lower().replace("10 bit", "10bit")
+        if label not in labels:
+            labels.append(label)
+
+    qualities = ""
+    if labels:
+        combined_files = re.search(r"\bcombined\b", quality_section, re.IGNORECASE)
+        if combined_files and "1080p" in labels:
+            summary_labels = [label for label in labels if label != "1080p"]
+            qualities = "👁‍🗨"
+            if summary_labels:
+                qualities += " " + " , ".join(summary_labels)
+            qualities += " & 1080p and Combined Files"
+        elif combined_files:
+            qualities = "👁‍🗨 " + " , ".join(labels) + " and Combined Files"
+        else:
+            qualities = "👁‍🗨 " + " , ".join(labels)
+        if re.search(r"premium qualit(?:y|ies)", quality_section, re.IGNORECASE):
+            qualities += "  {Premium Qualities}"
+    return prefix, qualities
+
+
+def _build_notification_caption(refs: dict) -> str:
+    caption_prefix, qualities = _split_notification_caption(refs["source_caption"])
+    template = refs["notification_template"]
+    if not template or "{caption_prefix}" not in template:
+        template = (
+            "{caption_prefix}\n\n"
+            "{qualities}\n\n"
+            "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n"
+            "      🍿 COMPLETE EPISODES 🍿\n\n"
+            "⚜️Join  Below Link For Download👇\n"
+            "{destination_link}\n"
+            "{destination_link}"
+        )
     return (
-        template.replace("{title}", title)
-        .replace("{qualities}", "\n".join(quality_lines))
-        .replace("{destination_link}", f"[OPEN POST]({post_link})")
+        template.replace("{caption_prefix}", caption_prefix)
+        .replace("{qualities}", qualities)
+        .replace("{destination_link}", refs["destination_link"])
     )
 
 
-async def post_destination_notification(refs: dict, message_id: int):
+async def post_destination_notification(refs: dict):
     notification_channel = refs["notification_channel"]
     if notification_channel is None:
         return
 
-    post_link = refs["destination_link"]
-    if post_link is None:
-        post_link = _get_destination_post_link(
-            refs["destination_channel"], message_id
-        )
-    caption = _build_notification_caption(refs, post_link)
+    caption = _build_notification_caption(refs)
     cap_text, cap_ents = build_caption(caption)
     try:
-        sent = await safe_send_message(
+        sent = await safe_send_file(
             notification_channel,
-            cap_text,
+            file=refs["thumb_path"],
+            caption=cap_text,
             formatting_entities=cap_ents,
         )
         refs["notification_msg_id"] = sent.id
         print(
-            f"✅ Notification post sent to {notification_channel} "
-            f"(id: {sent.id}, destination: {post_link})"
+            f"✅ Notification post sent to {notification_channel} (id: {sent.id})"
         )
     except Exception as exc:
         print(f"❌ Notification post failed: {exc}")
@@ -1135,7 +1124,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
                 )
                 refs["destination_msg_id"] = sent.id
                 print(f"✅ Destination post created (id: {sent.id})")
-                await post_destination_notification(refs, sent.id)
+                await post_destination_notification(refs)
             except Exception as exc:
                 print(f"❌ Destination post failed: {exc}")
             return

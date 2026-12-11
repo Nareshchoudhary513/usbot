@@ -7,7 +7,7 @@
     "after_post": [],
     "notification_channel": -1004444444444,
     "destination_link": "https://t.me/c/2222222222/123",
-    "notification_template": "**🔰 New Episode Uploaded 🔰**\n\n🎬 {title}\n\n{qualities}\n\n⚜️ Join Below For Early Access👇\n{destination_link}"
+    "notification_template": "{caption_prefix}\n\n{qualities}\n\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n      🍿 COMPLETE EPISODES 🍿\n\n⚜️Join  Below Link For Download👇\n{destination_link}\n{destination_link}"
   },
   {
     "source_channel": -1004444444444,

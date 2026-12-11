@@ -49,16 +49,16 @@ Optionally add an `after_post` list to a route to forward existing Telegram mess
 
 Add this field inside that route’s object. Omit it or set it to `[]` for no extras; include one item to forward only one message. The account running the bot must be able to access the messages being forwarded.
 
-Optionally add `notification_channel` to a route to post a redirect announcement after the destination post is created. The channel can be a public or private Telegram channel the bot account can publish to. Set `notification_template` to customize the caption; supported placeholders are `{title}`, `{qualities}`, and `{destination_link}`. Quality lines are detected from the source caption and linked to the route's manually configured `destination_link`.
+Optionally add `notification_channel` to a route to post a redirect announcement with the same thumbnail photo after the destination post is created. The channel can be a public or private Telegram channel the bot account can publish to. The notification preserves the source caption up to the first quality line, replaces the rest with a compact quality summary and “COMPLETE EPISODES” section, and appends the manually configured `destination_link` twice. A custom `notification_template` can use `{caption_prefix}`, `{qualities}`, and `{destination_link}`.
 
 ```json
 "notification_channel": -1007777777777,
-"notification_template": "**🔰 New Episode Uploaded 🔰**\n\n🎬 {title}\n\n{qualities}\n\n⚜️ Join Below For Early Access👇\n{destination_link}"
+"notification_template": "{caption_prefix}\n\n{qualities}\n\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n      🍿 COMPLETE EPISODES 🍿\n\n⚜️Join Below Link For Download👇\n{destination_link}\n{destination_link}"
 ```
 
-Omit `notification_channel` or set it to `null` to disable notifications for that route.
+Omit `notification_channel` or set it to `null` to disable notifications for that route. A `destination_link` is required whenever notifications are enabled.
 
-Add `destination_link` to use a manually set private/public Telegram link for this route. The same link is used by `{destination_link}` and by each quality entry in `{qualities}`:
+Add `destination_link` to set the private/public Telegram link for this route. The configured link is appended once after the quality summary:
 
 ```json
 "destination_link": "https://t.me/c/5886609039/425"

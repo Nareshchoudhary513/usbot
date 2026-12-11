@@ -473,6 +473,7 @@ async def _handle_renamer_event(event):
         return
 
     text = event.message.text or ""
+    renamer_clearall_events[idx].set()
     if re.search(
         r"\bsuccess:\s*user\s+data\s+cleared\."
         r"|\bnotice:\s*no\s+user\s+data\s+found\s+to\s+clear\.",
@@ -480,7 +481,6 @@ async def _handle_renamer_event(event):
         re.IGNORECASE,
     ):
         print(f"✅ Renamer #{idx+1} confirmed /clearall")
-        renamer_clearall_events[idx].set()
     if re.search(r"thumbnail\s+saved\s+successfully", text, re.IGNORECASE):
         print(f"✅ Renamer #{idx+1} thumbnail saved")
         renamer_thumb_events[idx].set()

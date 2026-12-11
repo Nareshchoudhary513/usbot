@@ -1473,8 +1473,17 @@ async def process_post(event):
 
         print(f"📋 Links to process ({len(links)}): {[lbl for lbl, _ in links]}")
 
-        for idx, (label, url) in enumerate(links, start=1):
-            await process_link(url, idx, label, thumb_path, refs)
+        link_results = await asyncio.gather(
+            *(
+                process_link(url, idx, label, thumb_path, refs)
+                for idx, (label, url) in enumerate(links, start=1)
+            ),
+            return_exceptions=True,
+        )
+        for (label, url), result in zip(links, link_results):
+            if isinstance(result, Exception):
+                print(f"❌ {label} link task failed: {result}")
+                await update_destination_link(refs, url, None)
 
         await forward_after_post_messages(refs)
 

@@ -1105,9 +1105,16 @@ def build_caption(
     for line in text.splitlines(keepends=True):
         line_text = line.rstrip("\r\n").rstrip()
         if line_text.strip():
-            if first_nonempty_line or (
-                quote_quality_lines and quote_quality_pattern.search(line_text)
-            ):
+            is_quality_item = "🔰" in line_text
+            is_first_quote = first_nonempty_line and not (
+                quote_quality_lines and is_quality_item
+            )
+            is_special_quality_quote = (
+                quote_quality_lines
+                and not is_quality_item
+                and quote_quality_pattern.search(line_text)
+            )
+            if is_first_quote or is_special_quality_quote:
                 length = len(line_text.encode("utf-16-le")) // 2
                 entities.append(MessageEntityBlockquote(offset=offset, length=length))
             first_nonempty_line = False

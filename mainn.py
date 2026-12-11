@@ -1417,7 +1417,7 @@ async def process_link(
 async def process_post(event):
     try:
         msg  = event.message
-        text = msg.text or ""
+        text = msg.raw_text or ""
         route = channel_routes.get(event.chat_id)
         if route is None:
             print(f"No channel routing configured for source {event.chat_id} — skip")
@@ -1506,7 +1506,7 @@ async def queue_worker():
 @client.on(events.NewMessage(chats=source_channels))
 async def handler(event):
     msg = event.message
-    if not msg.photo or not msg.text:
+    if not msg.photo or not msg.raw_text:
         return
     key = (event.chat_id, msg.id)
     if key in processed:

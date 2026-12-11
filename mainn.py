@@ -1100,7 +1100,7 @@ def build_caption(
     offset = 0
     first_nonempty_line = True
     combined_10bit_pattern = re.compile(
-        r"(?=.*\b10[\s-]*bit\b)(?=.*\bcombined\s+files?\b)", re.IGNORECASE
+        r"(?=.*\b10[\s-]*bit\b)(?=.*\bcombined\b)", re.IGNORECASE
     )
     for line in text.splitlines(keepends=True):
         line_text = line.rstrip("\r\n").rstrip()

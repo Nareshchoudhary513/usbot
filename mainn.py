@@ -32,7 +32,7 @@ from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, BotResponseTimeoutError
 from telethon.extensions import markdown as tg_markdown
 from telethon.sessions import StringSession
-from telethon.tl.types import MessageEntityBlockquote
+from telethon.tl.types import MessageEntityBlockquote, MessageEntityBold
 from PIL import Image
 from playwright.async_api import async_playwright
 
@@ -1027,9 +1027,21 @@ async def batch_shorten_and_update(
 # ══════════════════════════════════════════════
 #  CAPTION -> (text, entities) WITH BLOCKQUOTE
 # ══════════════════════════════════════════════
-def build_caption(caption_md: str):
+def build_caption(caption_md: str, *, bold_lines: bool = False):
     text, entities = tg_markdown.parse(caption_md)
     entities = list(entities)
+    if bold_lines:
+        entities = [
+            entity for entity in entities if not isinstance(entity, MessageEntityBold)
+        ]
+        offset = 0
+        for line in text.splitlines(keepends=True):
+            line_text = line.rstrip("\r\n")
+            length = len(line_text.encode("utf-16-le")) // 2
+            if line_text.strip():
+                entities.append(MessageEntityBold(offset=offset, length=length))
+            offset += len(line.encode("utf-16-le")) // 2
+
     offset = 0
     for line in text.split("\n"):
         if line.strip():
@@ -1174,7 +1186,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
                 return
 
             caption = _build_destination_caption(refs)
-            cap_text, cap_ents = build_caption(caption)
+            cap_text, cap_ents = build_caption(caption, bold_lines=True)
             try:
                 sent = await safe_send_file(
                     refs["destination_channel"],
@@ -1193,7 +1205,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
             return
 
         caption = _build_destination_caption(refs)
-        cap_text, cap_ents = build_caption(caption)
+        cap_text, cap_ents = build_caption(caption, bold_lines=True)
         try:
             await client.edit_message(
                 refs["destination_channel"],

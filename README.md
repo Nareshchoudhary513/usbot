@@ -49,7 +49,7 @@ Optionally add an `after_post` list to a route to forward existing Telegram mess
 
 Add this field inside that route’s object. Omit it or set it to `[]` for no extras; include one item to forward only one message. The account running the bot must be able to access the messages being forwarded.
 
-Optionally add `notification_channel` to a route to post a redirect announcement with the same thumbnail photo after the destination post is created. The channel can be a public or private Telegram channel the bot account can publish to. The notification preserves the source caption up to the first quality line, replaces the rest with a compact quality summary and “COMPLETE EPISODES” section, and appends the manually configured `destination_link` twice. A custom `notification_template` can use `{caption_prefix}`, `{qualities}`, and `{destination_link}`.
+Optionally add `notification_channel` to a route to post a redirect announcement with the same thumbnail photo after the destination post is created. The channel can be a public or private Telegram channel the bot account can publish to. The notification caption is bold, preserves the source caption up to the first quality line (excluding the “Sample Video” section), replaces the rest with a compact quality summary and “COMPLETE EPISODES” section, and appends the manually configured `destination_link` twice. A custom `notification_template` can use `{caption_prefix}`, `{qualities}`, and `{destination_link}`.
 
 ```json
 "notification_channel": -1007777777777,
@@ -64,7 +64,7 @@ Add `destination_link` to set the private/public Telegram link for this route. T
 "destination_link": "https://t.me/c/5886609039/425"
 ```
 
-`RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer, for example `RENAMERS=[{"bot":"renamer_one","output_ch":-1001234567890}]`. After sending `/thumb` as a reply to the uploaded thumbnail, the bot waits 15 seconds for “Thumbnail saved successfully.” If no confirmation arrives, it retries the same reply every 60 seconds until confirmed. This applies to every configured renamer. On Railway, set the global variables and `CHANNELS_JSON` under the service’s **Variables** page.
+`RENAMERS` is a JSON array with a `bot` and integer `output_ch` for each renamer, for example `RENAMERS=[{"bot":"renamer_one","output_ch":-1001234567890}]`. After sending `/thumb` as a reply to the uploaded thumbnail, the bot waits 15 seconds for “Thumbnail saved successfully.” If no confirmation arrives, it retries the same reply every 60 seconds until confirmed. After forwarding files, it waits for the renamer’s “Added … files to queue” message, then waits 10 seconds before sending `/done`. This applies to every configured renamer. On Railway, set the global variables and `CHANNELS_JSON` under the service’s **Variables** page.
 
 Up to two source posts are processed in parallel, with each post’s links handled in order. Each post is staged immediately; its destination post appears once the first source link has completed, with unfinished links marked “⏳ Coming soon...”. The full destination caption is bold and is edited as further links complete. Source bold, italic, code, and strikethrough formatting is retained in the captions. Relative logo and session paths are resolved from the project directory.
 

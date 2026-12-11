@@ -246,6 +246,7 @@ client           = TelegramClient(telegram_session, api_id, api_hash)
 processed        = set()
 renamer_events   = [asyncio.Event() for _ in RENAMERS]
 renamer_thumb_events = [asyncio.Event() for _ in RENAMERS]
+renamer_queue_events = [asyncio.Event() for _ in RENAMERS]
 file_group_lock  = asyncio.Lock()
 
 bypass_pending: dict[str, asyncio.Future] = {}
@@ -474,6 +475,9 @@ async def _handle_renamer_event(event):
     if re.search(r"thumbnail\s+saved\s+successfully", text, re.IGNORECASE):
         print(f"✅ Renamer #{idx+1} thumbnail saved")
         renamer_thumb_events[idx].set()
+    if re.search(r"\badded\s+\d+\s+files?\s+to\s+queue\b", text, re.IGNORECASE):
+        print(f"✅ Renamer #{idx+1} confirmed files added to queue")
+        renamer_queue_events[idx].set()
     if re.search(r'task\s*\d*\s*completed', text, re.IGNORECASE):
         print(f"✅ Renamer #{idx+1} Task Completed!")
         renamer_events[idx].set()
@@ -849,12 +853,17 @@ async def send_to_renamer_and_collect(
     await _send_renamer_thumb_until_ack(renamer_idx, r_bot, sent_img.id)
 
     print(f"  {len(collected_files)} files forward kar raha hoon...")
+    queue_ev = renamer_queue_events[renamer_idx]
+    queue_ev.clear()
     await safe_forward_messages(
         r_bot,
         collected_files,
         bot_username,
         drop_author=True,
     )
+    print(f"⏳ Renamer #{renamer_idx+1} queue confirmation ka wait...")
+    await queue_ev.wait()
+    print(f"✅ Renamer #{renamer_idx+1} confirmed files in queue; waiting 10s")
     await asyncio.sleep(10)
 
     await safe_send_message(r_bot, "/done")
@@ -1075,6 +1084,11 @@ def _build_destination_caption(refs: dict) -> str:
 
 def _split_notification_caption(source_caption: str) -> tuple[str, str]:
     lines = source_caption.splitlines()
+    lines = [
+        line
+        for index, line in enumerate(lines)
+        if not _is_sample_video_link_line(lines, index)
+    ]
     quality_pattern = re.compile(
         r"(?<!\w)(?:144p|240p|360p|480p|720p|1080p|1440p|2160p|4k)(?!\w)",
         re.IGNORECASE,
@@ -1141,7 +1155,7 @@ async def post_destination_notification(refs: dict):
         return
 
     caption = _build_notification_caption(refs)
-    cap_text, cap_ents = build_caption(caption)
+    cap_text, cap_ents = build_bold_caption(caption)
     try:
         sent = await safe_send_file(
             notification_channel,

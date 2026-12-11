@@ -1598,15 +1598,54 @@ async def process_post_with_semaphore(event):
 
 
 async def queue_worker():
+    active_tasks: set[asyncio.Task] = set()
+
     while True:
         event = await post_queue.get()
         print(f"\n📋 Post uthaya | Queue size: {post_queue.qsize()}")
-        try:
-            asyncio.create_task(process_post_with_semaphore(event))
-        except Exception as e:
-            print(f"Queue worker error: {e}")
-        finally:
+
+        if len(active_tasks) >= 2:
+            done, active_tasks = await asyncio.wait(
+                active_tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            active_tasks = set(active_tasks)
+            for completed in done:
+                if completed.cancelled():
+                    print("Queue worker: queued post task was cancelled")
+                    continue
+                error = completed.exception()
+                if error:
+                    print(f"Queue worker task error: {error}")
+
+        task = asyncio.create_task(
+            process_post_with_semaphore(event),
+            name=f"post-{event.chat_id}-{event.message.id}",
+        )
+        active_tasks.add(task)
+
+        chat_id = event.chat_id
+        message_id = event.message.id
+
+        def post_task_done(completed: asyncio.Task):
+            active_tasks.discard(completed)
             post_queue.task_done()
+            if completed.cancelled():
+                print(f"Queue worker: post task cancelled | chat={chat_id} | msg={message_id}")
+                return
+            error = completed.exception()
+            if error:
+                print(
+                    f"Queue worker: post task failed | chat={chat_id} "
+                    f"| msg={message_id} | error={error}"
+                )
+            else:
+                print(
+                    f"Queue worker: post task completed | chat={chat_id} "
+                    f"| msg={message_id}"
+                )
+
+        task.add_done_callback(post_task_done)
 
 
 # ══════════════════════════════════════════════
@@ -1616,6 +1655,10 @@ async def queue_worker():
 async def handler(event):
     msg = event.message
     if not msg.photo or not msg.raw_text:
+        print(
+            f"📥 Post skipped | id={msg.id} | chat={event.chat_id} "
+            f"| photo={bool(msg.photo)} | text={bool(msg.raw_text)}"
+        )
         return
     key = (event.chat_id, msg.id)
     if key in processed:

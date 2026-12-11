@@ -1081,7 +1081,7 @@ def build_caption(
     caption_md: str,
     *,
     bold_lines: bool = False,
-    quote_combined_quality_line: bool = False,
+    quote_quality_lines: bool = False,
 ):
     text, entities = tg_markdown.parse(caption_md)
     entities = list(entities)
@@ -1099,15 +1099,14 @@ def build_caption(
 
     offset = 0
     first_nonempty_line = True
-    combined_10bit_pattern = re.compile(
-        r"(?=.*\b10[\s-]*bit\b)(?=.*\bcombined\b)", re.IGNORECASE
+    quote_quality_pattern = re.compile(
+        r"\b10[\s-]*bit\b|\bcombined\b", re.IGNORECASE
     )
     for line in text.splitlines(keepends=True):
         line_text = line.rstrip("\r\n").rstrip()
         if line_text.strip():
             if first_nonempty_line or (
-                quote_combined_quality_line
-                and combined_10bit_pattern.search(line_text)
+                quote_quality_lines and quote_quality_pattern.search(line_text)
             ):
                 length = len(line_text.encode("utf-16-le")) // 2
                 entities.append(MessageEntityBlockquote(offset=offset, length=length))
@@ -1255,7 +1254,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
 
             caption = _build_destination_caption(refs)
             cap_text, cap_ents = build_caption(
-                caption, bold_lines=True, quote_combined_quality_line=True
+                caption, bold_lines=True, quote_quality_lines=True
             )
             try:
                 sent = await safe_send_file(
@@ -1276,7 +1275,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
 
         caption = _build_destination_caption(refs)
         cap_text, cap_ents = build_caption(
-            caption, bold_lines=True, quote_combined_quality_line=True
+            caption, bold_lines=True, quote_quality_lines=True
         )
         try:
             await client.edit_message(

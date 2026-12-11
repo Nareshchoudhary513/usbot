@@ -32,7 +32,7 @@ from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, BotResponseTimeoutError
 from telethon.extensions import markdown as tg_markdown
 from telethon.sessions import StringSession
-from telethon.tl.types import MessageEntityBlockquote
+from telethon.tl.types import MessageEntityBlockquote, MessageEntityBold
 from PIL import Image
 from playwright.async_api import async_playwright
 
@@ -216,6 +216,8 @@ LOGO_PADDING    = 20
 FILE_POLL_INTERVAL = 5
 FILE_WAIT_TIMEOUT  = 60
 RENAMER_TIMEOUT    = 7200
+RENAMER_THUMB_ACK_TIMEOUT = 15
+RENAMER_THUMB_RETRY_INTERVAL = 60
 HOW_TO_LINK        = os.getenv("HOW_TO_LINK", "https://t.me/howtoopenlinkslucifer/29").strip()
 PENDING_LINK_TEXT  = "⏳ Coming soon..."
 
@@ -243,6 +245,7 @@ telegram_session = (
 client           = TelegramClient(telegram_session, api_id, api_hash)
 processed        = set()
 renamer_events   = [asyncio.Event() for _ in RENAMERS]
+renamer_thumb_events = [asyncio.Event() for _ in RENAMERS]
 file_group_lock  = asyncio.Lock()
 
 bypass_pending: dict[str, asyncio.Future] = {}
@@ -468,6 +471,9 @@ async def _handle_renamer_event(event):
         return
 
     text = event.message.text or ""
+    if re.search(r"thumbnail\s+saved\s+successfully", text, re.IGNORECASE):
+        print(f"✅ Renamer #{idx+1} thumbnail saved")
+        renamer_thumb_events[idx].set()
     if re.search(r'task\s*\d*\s*completed', text, re.IGNORECASE):
         print(f"✅ Renamer #{idx+1} Task Completed!")
         renamer_events[idx].set()
@@ -491,6 +497,19 @@ def _is_skip_line(line: str) -> bool:
     return any(marker in low for marker in SKIP_LINE_MARKERS)
 
 
+def _is_sample_video_link_line(lines: list[str], index: int) -> bool:
+    line = lines[index]
+    if "sample video" in line.lower():
+        return True
+    if not re.search(r"https?://", line):
+        return False
+    for previous in range(index - 1, -1, -1):
+        if not lines[previous].strip():
+            continue
+        return "sample video" in lines[previous].lower()
+    return False
+
+
 def _clean_url(url: str) -> str:
     out = []
     for ch in url:
@@ -506,7 +525,7 @@ def extract_links(text: str) -> list[tuple[str, str]]:
     seen: set[str] = set()
 
     for i, line in enumerate(lines):
-        if _is_skip_line(line):
+        if _is_skip_line(line) or _is_sample_video_link_line(lines, i):
             continue
 
         urls = re.findall(r'https?://[^\s\)\]]+', line)
@@ -548,7 +567,7 @@ def edit_caption(text: str) -> str:
 
     protected_indices = set()
     for i, line in enumerate(lines):
-        if _is_skip_line(line):
+        if _is_skip_line(line) or _is_sample_video_link_line(lines, i):
             continue
         if re.search(r'https?://[^\s]+', line):
             protected_indices.add(i)
@@ -563,7 +582,7 @@ def edit_caption(text: str) -> str:
     for i, line in enumerate(lines):
         stripped = line.strip()
 
-        if _is_skip_line(stripped):
+        if _is_skip_line(stripped) or _is_sample_video_link_line(lines, i):
             continue
 
         if i not in protected_indices and re.search(r'https?://[^\s]+', stripped):
@@ -781,6 +800,34 @@ async def collect_files_from_bot(tg_url: str) -> tuple[list, object] | tuple[Non
 #  RENAMER KO BHEJO + WAIT + COLLECT
 #  (bot_username param ab log_channel bhi ho sakta hai)
 # ══════════════════════════════════════════════
+async def _send_renamer_thumb_until_ack(renamer_idx: int, r_bot: str, image_id: int):
+    thumb_ev = renamer_thumb_events[renamer_idx]
+    thumb_ev.clear()
+    while True:
+        await safe_send_message(r_bot, "/thumb", reply_to=image_id)
+        try:
+            await asyncio.wait_for(
+                thumb_ev.wait(), timeout=RENAMER_THUMB_ACK_TIMEOUT
+            )
+            print(f"✅ Renamer #{renamer_idx+1} confirmed thumbnail saved")
+            return
+        except asyncio.TimeoutError:
+            print(
+                f"⚠️ Renamer #{renamer_idx+1} did not confirm /thumb within "
+                f"{RENAMER_THUMB_ACK_TIMEOUT}s; retrying in "
+                f"{RENAMER_THUMB_RETRY_INTERVAL}s"
+            )
+
+        try:
+            await asyncio.wait_for(
+                thumb_ev.wait(), timeout=RENAMER_THUMB_RETRY_INTERVAL
+            )
+            print(f"✅ Renamer #{renamer_idx+1} confirmed thumbnail saved")
+            return
+        except asyncio.TimeoutError:
+            continue
+
+
 async def send_to_renamer_and_collect(
     collected_files: list,
     bot_username,
@@ -799,8 +846,7 @@ async def send_to_renamer_and_collect(
     sent_img = await safe_send_file(r_bot, file=thumb_path)
     await asyncio.sleep(2)
 
-    await safe_send_message(r_bot, "/thumb", reply_to=sent_img.id)
-    await asyncio.sleep(5)
+    await _send_renamer_thumb_until_ack(renamer_idx, r_bot, sent_img.id)
 
     print(f"  {len(collected_files)} files forward kar raha hoon...")
     await safe_forward_messages(
@@ -985,6 +1031,15 @@ def build_caption(caption_md: str):
     return text, entities
 
 
+def build_bold_caption(caption_md: str):
+    text, entities = build_caption(caption_md)
+    entities = [entity for entity in entities if not isinstance(entity, MessageEntityBold)]
+    if text:
+        length = len(text.encode("utf-16-le")) // 2
+        entities.append(MessageEntityBold(offset=0, length=length))
+    return text, entities
+
+
 # ══════════════════════════════════════════════
 #  STAGING + DESTINATION UPDATES
 # ══════════════════════════════════════════════
@@ -1114,7 +1169,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
                 return
 
             caption = _build_destination_caption(refs)
-            cap_text, cap_ents = build_caption(caption)
+            cap_text, cap_ents = build_bold_caption(caption)
             try:
                 sent = await safe_send_file(
                     refs["destination_channel"],
@@ -1133,7 +1188,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
             return
 
         caption = _build_destination_caption(refs)
-        cap_text, cap_ents = build_caption(caption)
+        cap_text, cap_ents = build_bold_caption(caption)
         try:
             await client.edit_message(
                 refs["destination_channel"],

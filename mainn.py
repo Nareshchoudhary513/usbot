@@ -1041,6 +1041,7 @@ def build_caption(caption_md: str):
 
 
 def build_bold_caption(caption_md: str):
+    caption_md = re.sub(r"\*+", "", caption_md)
     text, entities = build_caption(caption_md)
     entities = [entity for entity in entities if not isinstance(entity, MessageEntityBold)]
     if text:

@@ -19,6 +19,8 @@ chmod 600 .env
 
 Put global settings and credentials such as `API_ID`, `API_HASH`, `FILE_GROUP`, `LOG_CHANNEL`, `BYPASS_BOT`, and `RENAMERS` in `.env`. Edit `channels.json` in the project root (the same folder as `mainn.py`) for all per-source routing. Add one object for each source:
 
+Link bypass first tries the configured `BYPASS_BOT` twice, waiting up to 60 seconds per attempt. If it does not return a labeled “bypass link”, the script falls back to `@BlazeBypassBot` for up to two attempts, spaced 30 seconds apart. A bypass link returned in a new or edited bot message is picked up and passed through the same downstream workflow.
+
 ```json
 [
   {

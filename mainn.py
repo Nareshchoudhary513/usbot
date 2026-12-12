@@ -358,10 +358,13 @@ async def _handle_bypass_message(event):
     if not match:
         return
 
-    chat = await event.get_chat()
-    responding_bot = (getattr(chat, "username", "") or "").lower()
+    sender = await event.get_sender()
+    responding_bot = (getattr(sender, "username", "") or "").lower()
     if responding_bot not in _bypass_bot_usernames:
-        return
+        chat = await event.get_chat()
+        responding_bot = (getattr(chat, "username", "") or "").lower()
+        if responding_bot not in _bypass_bot_usernames:
+            return
 
     bypassed_url = match.group(1).strip().rstrip(").,]")
     print(f"⚡ bypass_watcher: URL pakda → {bypassed_url}")

@@ -371,12 +371,8 @@ def _extract_bypassed_url(message_text: str) -> str | None:
 def _find_bypassed_result(
     messages,
     requested_link: str,
-    after_message_id: int,
 ) -> str | None:
     for message in messages:
-        if message.id <= after_message_id:
-            continue
-
         message_text = message.text or message.raw_text or ""
         bypassed_url = _extract_bypassed_url(message_text)
         if not bypassed_url:
@@ -736,7 +732,7 @@ async def bypass_link(link: str) -> str | None:
             attempt_started = asyncio.get_event_loop().time()
 
             try:
-                sent_message = await safe_send_message(bot, current_link)
+                await safe_send_message(bot, current_link)
                 print(f"  📨 Link bheja — @{bot} ka wait (max {timeout}s)...")
                 loop = asyncio.get_event_loop()
                 deadline = loop.time() + timeout
@@ -754,7 +750,6 @@ async def bypass_link(link: str) -> str | None:
                         bypassed_url = _find_bypassed_result(
                             messages,
                             current_link,
-                            sent_message.id,
                         )
                         if bypassed_url:
                             print(f"  ✅ Edited bot reply found in @{bot} history")

@@ -345,6 +345,7 @@ def _drain_queue(q: asyncio.Queue):
 #  BYPASS WATCHER
 # ══════════════════════════════════════════════
 _bypass_bot_names = list(dict.fromkeys((bypass_bot, FALLBACK_BYPASS_BOT)))
+_bypass_bot_usernames = {bot.lower() for bot in _bypass_bot_names}
 
 
 async def _handle_bypass_message(event):
@@ -359,6 +360,9 @@ async def _handle_bypass_message(event):
 
     chat = await event.get_chat()
     responding_bot = (getattr(chat, "username", "") or "").lower()
+    if responding_bot not in _bypass_bot_usernames:
+        return
+
     bypassed_url = match.group(1).strip().rstrip(").,]")
     print(f"⚡ bypass_watcher: URL pakda → {bypassed_url}")
 
@@ -368,12 +372,12 @@ async def _handle_bypass_message(event):
             print(f"  ✅ Future resolved for: {original_link[:60]}")
 
 
-@client.on(events.NewMessage(chats=_bypass_bot_names))
+@client.on(events.NewMessage(incoming=True))
 async def bypass_watcher(event):
     await _handle_bypass_message(event)
 
 
-@client.on(events.MessageEdited(chats=_bypass_bot_names))
+@client.on(events.MessageEdited())
 async def bypass_edit_watcher(event):
     await _handle_bypass_message(event)
 

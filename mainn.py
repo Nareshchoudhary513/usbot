@@ -1,23 +1,3 @@
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 import asyncio
 import json
 import unicodedata
@@ -347,17 +327,47 @@ def _drain_queue(q: asyncio.Queue):
 _bypass_bot_names = list(dict.fromkeys((bypass_bot, FALLBACK_BYPASS_BOT)))
 _bypass_bot_usernames = {bot.lower() for bot in _bypass_bot_names}
 
+# URL characters: stop at whitespace, *, and markdown link closers ] )
+_URL_CAPTURE = r'(https?://[^\s\*\n\]\)]+)'
+
+
+def _plain_text(message) -> str:
+    """
+    Always prefer raw_text (plain, no markdown) so that hyperlinks such as
+    [https://x](https://x) are not turned into markdown syntax.
+    """
+    return (
+        getattr(message, "raw_text", None)
+        or getattr(message, "text", None)
+        or ""
+    )
+
+
+def _clean_captured_url(url: str) -> str:
+    return url.strip().rstrip(").,]")
+
+
+def _extract_original_link(message_text: str) -> str | None:
+    match = re.search(
+        r'Original\s*link\s*[:\-]?\s*[\*\s]*' + _URL_CAPTURE,
+        message_text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    return _clean_captured_url(match.group(1))
+
 
 def _extract_bypassed_url(message_text: str) -> str | None:
     match = re.search(
-        r'Bypass(?:ed)?\s+link\s*(?:is\s*)?[:\-]?\s*[✅⚡️\*\s]*(https?://[^\s\*\n]+)',
+        r'Bypass(?:ed)?\s*link\s*(?:is\s*)?[:\-]?\s*[✅⚡️\*\s]*' + _URL_CAPTURE,
         message_text,
         re.IGNORECASE,
     )
     if not match:
         return None
 
-    bypassed_url = match.group(1).strip().rstrip(").,]")
+    bypassed_url = _clean_captured_url(match.group(1))
     if bypassed_url.endswith(("?", "&")):
         continuation = re.match(
             r'\s*([A-Za-z0-9_.~%-]+=[^\s\*\n]+)',
@@ -373,28 +383,19 @@ def _find_bypassed_result(
     requested_link: str,
 ) -> str | None:
     for message in messages:
-        message_text = message.text or message.raw_text or ""
+        message_text = _plain_text(message)
         bypassed_url = _extract_bypassed_url(message_text)
         if not bypassed_url:
             continue
 
-        original_match = re.search(
-            r'\**\s*Original\s+link\s*\**\s*[:\-]?\s*\**\s*(https?://[^\s\*\n]+)',
-            message_text,
-            re.IGNORECASE,
-        )
-        original_link = (
-            original_match.group(1).strip().rstrip(").,]")
-            if original_match
-            else None
-        )
+        original_link = _extract_original_link(message_text)
         if original_link == requested_link:
             return bypassed_url
     return None
 
 
 async def _handle_bypass_message(event):
-    msg = event.message.text or ""
+    msg = _plain_text(event.message)
     bypassed_url = _extract_bypassed_url(msg)
     if not bypassed_url:
         return
@@ -407,12 +408,30 @@ async def _handle_bypass_message(event):
         if responding_bot not in _bypass_bot_usernames:
             return
 
-    print(f"⚡ bypass_watcher: URL pakda → {bypassed_url}")
+    original_link = _extract_original_link(msg)
+    print(f"⚡ bypass_watcher: URL pakda → {bypassed_url} (original: {original_link})")
 
-    for original_link, (expected_bot, fut) in list(bypass_pending.items()):
-        if expected_bot == responding_bot and not fut.done():
+    pending_for_bot = [
+        (link, fut)
+        for link, (expected_bot, fut) in list(bypass_pending.items())
+        if expected_bot == responding_bot and not fut.done()
+    ]
+
+    # 1) Exact match on the Original Link shown in the bot's reply
+    matched = [
+        (link, fut) for link, fut in pending_for_bot
+        if original_link and link == original_link
+    ]
+
+    # 2) If the bot normalised the link and nothing matched, but only one
+    #    request is waiting on this bot, it must be the one.
+    if not matched and len(pending_for_bot) == 1:
+        matched = pending_for_bot
+
+    for link, fut in matched:
+        if not fut.done():
             fut.set_result(bypassed_url)
-            print(f"  ✅ Future resolved for: {original_link[:60]}")
+            print(f"  ✅ Future resolved for: {link[:60]}")
 
 
 @client.on(events.NewMessage(incoming=True))
@@ -420,7 +439,7 @@ async def bypass_watcher(event):
     await _handle_bypass_message(event)
 
 
-@client.on(events.MessageEdited())
+@client.on(events.MessageEdited(incoming=True))
 async def bypass_edit_watcher(event):
     await _handle_bypass_message(event)
 
@@ -851,7 +870,7 @@ async def get_tg_deep_link(url: str) -> str | None:
 
 # ══════════════════════════════════════════════
 #  FILE BOT SE FILES COLLECT (event-driven)
-#  + LOG CHANNEL ME COPY (NEW)
+#  + LOG CHANNEL ME COPY
 #
 #  Files aate hi pehle log channel me forward hoti hain.
 #  Return value: (log_channel ke messages, log_channel)

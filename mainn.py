@@ -25,6 +25,7 @@ import re
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 import numpy as np
 from dotenv import load_dotenv
 from urllib.parse import urlparse, parse_qs
@@ -218,6 +219,7 @@ FILE_WAIT_TIMEOUT  = 60
 RENAMER_TIMEOUT    = 7200
 RENAMER_ACK_TIMEOUT = 15
 RENAMER_ACK_RETRY_INTERVAL = 60
+SOURCE_POLL_INTERVAL = 60
 HOW_TO_LINK        = os.getenv("HOW_TO_LINK", "https://t.me/howtoopenlinkslucifer/29").strip()
 PENDING_LINK_TEXT  = "⏳ Coming soon..."
 
@@ -244,6 +246,9 @@ telegram_session = (
 )
 client           = TelegramClient(telegram_session, api_id, api_hash)
 processed        = set()
+startup_message_ids: dict[int, int] = {}
+last_checked_message_ids: dict[int, int] = {}
+source_checkpoints_ready = asyncio.Event()
 renamer_events   = [asyncio.Event() for _ in RENAMERS]
 renamer_clearall_events = [asyncio.Event() for _ in RENAMERS]
 renamer_thumb_events = [asyncio.Event() for _ in RENAMERS]
@@ -1653,19 +1658,77 @@ async def queue_worker():
 # ══════════════════════════════════════════════
 @client.on(events.NewMessage(chats=source_channels))
 async def handler(event):
+    await source_checkpoints_ready.wait()
+    await queue_source_message(event)
+
+
+async def queue_source_message(event):
     msg = event.message
-    if not msg.photo or not msg.raw_text:
-        print(
-            f"📥 Post skipped | id={msg.id} | chat={event.chat_id} "
-            f"| photo={bool(msg.photo)} | text={bool(msg.raw_text)}"
-        )
+    chat_id = event.chat_id
+    if msg.id <= startup_message_ids.get(chat_id, 0):
         return
-    key = (event.chat_id, msg.id)
+    if msg.id <= last_checked_message_ids.get(chat_id, 0):
+        return
+
+    key = (chat_id, msg.id)
     if key in processed:
         return
     processed.add(key)
+
+    if not msg.photo or not msg.raw_text:
+        print(
+            f"📥 Post skipped | id={msg.id} | chat={chat_id} "
+            f"| photo={bool(msg.photo)} | text={bool(msg.raw_text)}"
+        )
+        return
     print(f"📥 Naya post (id: {msg.id}) | Queue: {post_queue.qsize() + 1}")
     await post_queue.put(event)
+
+
+async def initialize_source_checkpoints():
+    for chat_id in source_channels:
+        try:
+            latest_messages = await client.get_messages(chat_id, limit=1)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not establish startup checkpoint for source channel {chat_id}"
+            ) from exc
+
+        latest_message_id = latest_messages[0].id if latest_messages else 0
+        startup_message_ids[chat_id] = latest_message_id
+        last_checked_message_ids[chat_id] = latest_message_id
+        print(
+            f"Source checkpoint set | chat={chat_id} | message_id={latest_message_id}"
+        )
+
+    source_checkpoints_ready.set()
+
+
+async def poll_source_channels():
+    while True:
+        for chat_id in source_channels:
+            cursor = last_checked_message_ids[chat_id]
+            try:
+                async for msg in client.iter_messages(
+                    chat_id,
+                    min_id=cursor,
+                    reverse=True,
+                ):
+                    if msg.id <= last_checked_message_ids[chat_id]:
+                        continue
+
+                    await queue_source_message(
+                        SimpleNamespace(chat_id=chat_id, message=msg)
+                    )
+                    last_checked_message_ids[chat_id] = msg.id
+                    processed.discard((chat_id, msg.id))
+            except Exception as exc:
+                print(
+                    f"Source polling failed | chat={chat_id} | after_id="
+                    f"{last_checked_message_ids[chat_id]} | error={exc}"
+                )
+
+        await asyncio.sleep(SOURCE_POLL_INTERVAL)
 
 
 # ══════════════════════════════════════════════
@@ -1687,6 +1750,8 @@ async def main():
         await client.start()
     print("Bot started!")
     asyncio.create_task(queue_worker())
+    await initialize_source_checkpoints()
+    asyncio.create_task(poll_source_channels())
     await client.run_until_disconnected()
 
 

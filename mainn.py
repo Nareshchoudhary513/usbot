@@ -379,7 +379,7 @@ def _find_bypassed_result(
             continue
 
         original_match = re.search(
-            r'Original\s+link\s*[:\-]?\s*(https?://[^\s\*\n]+)',
+            r'\**\s*Original\s+link\s*\**\s*[:\-]?\s*\**\s*(https?://[^\s\*\n]+)',
             message_text,
             re.IGNORECASE,
         )

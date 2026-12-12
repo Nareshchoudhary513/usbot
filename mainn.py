@@ -348,14 +348,41 @@ _bypass_bot_names = list(dict.fromkeys((bypass_bot, FALLBACK_BYPASS_BOT)))
 _bypass_bot_usernames = {bot.lower() for bot in _bypass_bot_names}
 
 
-async def _handle_bypass_message(event):
-    msg = event.message.text or ""
+def _extract_bypassed_url(message_text: str) -> str | None:
     match = re.search(
         r'Bypass(?:ed)?\s+link\s*(?:is\s*)?[:\-]?\s*[✅⚡️\*\s]*(https?://[^\s\*\n]+)',
-        msg,
+        message_text,
         re.IGNORECASE,
     )
-    if not match:
+    return match.group(1).strip().rstrip(").,]") if match else None
+
+
+def _find_bypassed_result(messages, requested_link: str) -> str | None:
+    for message in messages:
+        message_text = message.text or ""
+        bypassed_url = _extract_bypassed_url(message_text)
+        if not bypassed_url:
+            continue
+
+        original_match = re.search(
+            r'Original\s+link\s*[:\-]?\s*(https?://[^\s\*\n]+)',
+            message_text,
+            re.IGNORECASE,
+        )
+        original_link = (
+            original_match.group(1).strip().rstrip(").,]")
+            if original_match
+            else None
+        )
+        if original_link == requested_link:
+            return bypassed_url
+    return None
+
+
+async def _handle_bypass_message(event):
+    msg = event.message.text or ""
+    bypassed_url = _extract_bypassed_url(msg)
+    if not bypassed_url:
         return
 
     sender = await event.get_sender()
@@ -366,7 +393,6 @@ async def _handle_bypass_message(event):
         if responding_bot not in _bypass_bot_usernames:
             return
 
-    bypassed_url = match.group(1).strip().rstrip(").,]")
     print(f"⚡ bypass_watcher: URL pakda → {bypassed_url}")
 
     for original_link, (expected_bot, fut) in list(bypass_pending.items()):
@@ -694,7 +720,23 @@ async def bypass_link(link: str) -> str | None:
             try:
                 await safe_send_message(bot, current_link)
                 print(f"  📨 Link bheja — @{bot} ka wait (max {timeout}s)...")
-                return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+                loop = asyncio.get_event_loop()
+                deadline = loop.time() + timeout
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    try:
+                        return await asyncio.wait_for(
+                            asyncio.shield(fut),
+                            timeout=min(5, remaining),
+                        )
+                    except asyncio.TimeoutError:
+                        messages = await client.get_messages(bot, limit=10)
+                        bypassed_url = _find_bypassed_result(messages, current_link)
+                        if bypassed_url:
+                            print(f"  ✅ Edited bot reply found in @{bot} history")
+                            return bypassed_url
             except asyncio.TimeoutError:
                 print(f"  ⏰ @{bot} attempt #{attempt} timeout ({timeout}s)")
             except Exception as e:

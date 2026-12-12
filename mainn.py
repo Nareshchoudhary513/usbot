@@ -354,7 +354,18 @@ def _extract_bypassed_url(message_text: str) -> str | None:
         message_text,
         re.IGNORECASE,
     )
-    return match.group(1).strip().rstrip(").,]") if match else None
+    if not match:
+        return None
+
+    bypassed_url = match.group(1).strip().rstrip(").,]")
+    if bypassed_url.endswith(("?", "&")):
+        continuation = re.match(
+            r'\s*([A-Za-z0-9_.~%-]+=[^\s\*\n]+)',
+            message_text[match.end():],
+        )
+        if continuation:
+            bypassed_url += continuation.group(1)
+    return bypassed_url
 
 
 def _find_bypassed_result(messages, requested_link: str) -> str | None:

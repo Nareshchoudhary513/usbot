@@ -4,6 +4,10 @@ import unicodedata
 import re
 import os
 import sys
+import html
+import urllib.parse
+import urllib.request
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
@@ -832,7 +836,7 @@ async def bypass_link(link: str) -> str | None:
 # ══════════════════════════════════════════════
 #  TG DEEP LINK
 # ══════════════════════════════════════════════
-async def get_tg_deep_link(url: str) -> str | None:
+async def _get_tg_deep_link_browser(url: str) -> str | None:
     if "telegram.me" in url or "t.me" in url:
         parsed = urlparse(url)
         path   = parsed.path.strip("/")
@@ -865,6 +869,95 @@ async def get_tg_deep_link(url: str) -> str | None:
         await browser.close()
 
     return tg_link
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _http_fetch_sync(url: str) -> tuple[str, str]:
+    """Fetch url WITHOUT following redirects. Returns (Location header, body)."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
+        },
+    )
+    try:
+        with opener.open(request, timeout=15) as response:
+            location = response.headers.get("Location", "") or ""
+            body = response.read(500_000).decode("utf-8", "replace")
+            return location, body
+    except urllib.error.HTTPError as exc:
+        location = exc.headers.get("Location", "") or ""
+        try:
+            body = exc.read(500_000).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return location, body
+
+
+def _find_tg_link_in_text(text: str) -> str | None:
+    if not text:
+        return None
+    for candidate in (text, urllib.parse.unquote(text)):
+        candidate = html.unescape(candidate)
+        m = re.search(r'tg://resolve\?[^\s"\'<>\\]+', candidate)
+        if m:
+            return m.group(0)
+        m = re.search(
+            r'https?://(?:t|telegram)\.me/([A-Za-z0-9_]+)\?start=([^\s"\'<>&\\]+)',
+            candidate,
+        )
+        if m:
+            return f"tg://resolve?domain={m.group(1)}&start={m.group(2)}"
+    return None
+
+
+async def _get_tg_deep_link_http(url: str, max_hops: int = 3) -> str | None:
+    """Light-weight lookup: follow redirects manually and scan headers/HTML."""
+    current = url
+    for _ in range(max_hops):
+        try:
+            location, body = await asyncio.to_thread(_http_fetch_sync, current)
+        except Exception as exc:
+            print(f"  ⚠️ HTTP deep-link fetch failed: {exc}")
+            return None
+
+        tg_link = _find_tg_link_in_text(location) or _find_tg_link_in_text(body)
+        if tg_link:
+            return tg_link
+
+        if location.startswith(("http://", "https://")) and location != current:
+            current = location
+            continue
+        return None
+    return None
+
+
+async def get_tg_deep_link(url: str) -> str | None:
+    # 1) Direct t.me link with ?start= — no network needed
+    if "telegram.me" in url or "t.me" in url:
+        parsed = urlparse(url)
+        path   = parsed.path.strip("/")
+        start  = parse_qs(parsed.query).get("start", [None])[0]
+        if path and start:
+            tg_url = f"tg://resolve?domain={path}&start={start}"
+            print(f"Direct tg URL: {tg_url}")
+            return tg_url
+
+    # 2) Fast HTTP request (no browser)
+    tg_link = await _get_tg_deep_link_http(url)
+    if tg_link:
+        print(f"✅ tg link HTTP se mila: {tg_link}")
+        return tg_link
+
+    # 3) Fallback: headless browser
+    print("🌐 HTTP se tg link nahi mila — browser fallback...")
+    return await _get_tg_deep_link_browser(url)
 
 
 # ══════════════════════════════════════════════

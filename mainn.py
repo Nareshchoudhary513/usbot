@@ -237,6 +237,7 @@ renamer_thumb_events = [asyncio.Event() for _ in RENAMERS]
 renamer_queue_events = [asyncio.Event() for _ in RENAMERS]
 file_group_lock  = asyncio.Lock()
 
+bypass_bot_lock  = asyncio.Lock()
 bypass_pending: dict[tuple[str, str], asyncio.Future] = {}  # (link, bot_lower) -> future
 
 renamer_busy = [False for _ in RENAMERS]
@@ -1544,7 +1545,10 @@ async def bypass_and_collect(link: str, link_index: int, label: str):
     print(f"🔗 Link {link_index} ({label}) bypass shuru: {link}")
 
     try:
-        bypassed_url = await bypass_link(link)
+        async with bypass_bot_lock:
+            print(f"🔒 bypass_bot_lock acquired for link {link_index}")
+            bypassed_url = await bypass_link(link)
+            print(f"🔓 bypass_bot_lock release for link {link_index}")
 
         if not bypassed_url:
             print(f"Link {link_index} bypass fail — skip")

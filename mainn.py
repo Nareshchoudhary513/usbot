@@ -567,6 +567,7 @@ async def _handle_renamer_event(event):
         return
 
     text = event.message.text or ""
+    renamer_clearall_events[idx].set()
     if re.search(
         r"\bsuccess:\s*user\s+data\s+cleared\."
         r"|\bnotice:\s*no\s+user\s+data\s+found\s+to\s+clear\.",
@@ -574,7 +575,6 @@ async def _handle_renamer_event(event):
         re.IGNORECASE,
     ):
         print(f"✅ Renamer #{idx+1} confirmed /clearall")
-        renamer_clearall_events[idx].set()
     if re.search(r"thumbnail\s+saved\s+successfully", text, re.IGNORECASE):
         print(f"✅ Renamer #{idx+1} thumbnail saved")
         renamer_thumb_events[idx].set()
@@ -1060,12 +1060,7 @@ async def collect_files_from_bot(tg_url: str) -> tuple[list, object] | tuple[Non
 # ══════════════════════════════════════════════
 async def _send_renamer_clearall_until_ack(renamer_idx: int, r_bot: str):
     clearall_ev = renamer_clearall_events[renamer_idx]
-    cycles = 0
     while True:
-        cycles += 1
-        if cycles > 3:
-            print(f"⚠️ Renamer #{renamer_idx+1} /clearall ack nahi mila (3 cycles) — aage badh raha hoon")
-            return
         clearall_ev.clear()
         await safe_send_message(r_bot, "/clearall")
         try:

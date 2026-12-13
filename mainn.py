@@ -207,13 +207,11 @@ PENDING_LINK_TEXT  = "⏳ Coming soon..."
 SKIP_LINE_MARKERS = ["simple video", "sample video", "how to download", "click here"]
 
 # ─── BYPASS RETRY CONFIG ──────────────────────
-BYPASS_TIMEOUT     = 60
-BYPASS_MAX_RETRIES = 2
+BYPASS_TIMEOUTS     = [60, 30]   # bot 1: attempt 1 = 60s, attempt 2 = 30s
 BYPASS_RETRY_WAIT  = 5
 BYPASS_MAX_HOPS    = 3
-BYPASS_START_GAP   = 60   # seconds between starting one link and the next
 FALLBACK_BYPASS_BOT = "BlazeBypassBot"
-FALLBACK_BYPASS_RETRIES = 2
+FALLBACK_BYPASS_TIMEOUTS = [30, 15]   # bot 2: attempt 1 = 30s, attempt 2 = 15s
 FALLBACK_BYPASS_INTERVAL = 30
 
 # ─── STORAGE BOT WAIT CONFIG (event-driven) ───
@@ -244,13 +242,11 @@ bypass_pending: dict[tuple[str, str], asyncio.Future] = {}  # (link, bot_lower) 
 renamer_busy = [False for _ in RENAMERS]
 renamer_available = asyncio.Condition()
 
-bypass_start_lock = asyncio.Lock()
-bypass_last_start = 0.0
 file_bot_lock    = asyncio.Lock()
 storage_bot_locks = {bot.lower(): asyncio.Lock() for bot in set(storage_bots)}
 post_semaphore   = asyncio.Semaphore(2)
 
-INTER_SEND_DELAY = 1.5
+INTER_SEND_DELAY = 5
 
 storage_bot_queues = {bot.lower(): asyncio.Queue() for bot in set(storage_bots)}
 
@@ -739,12 +735,12 @@ async def bypass_link(link: str) -> str | None:
     async def request_from_bot(
         bot: str,
         current_link: str,
-        retries: int,
-        timeout: int,
+        timeouts: list[int],
         retry_interval: int | None = None,
     ) -> str | None:
         key = (current_link, bot.lower())
-        for attempt in range(1, retries + 1):
+        retries = len(timeouts)
+        for attempt, timeout in enumerate(timeouts, start=1):
             print(f"🔄 @{bot} attempt #{attempt}/{retries}: {current_link}")
 
             loop = asyncio.get_event_loop()
@@ -791,50 +787,31 @@ async def bypass_link(link: str) -> str | None:
                     await asyncio.sleep(delay)
         return None
 
-    async def race_bots(current_link: str) -> str | None:
-        """Send the link to both bots at once; first valid result wins."""
-        configs = [
-            (bypass_bot, BYPASS_MAX_RETRIES, BYPASS_TIMEOUT, None),
-            (FALLBACK_BYPASS_BOT, FALLBACK_BYPASS_RETRIES,
-             FALLBACK_BYPASS_INTERVAL, FALLBACK_BYPASS_INTERVAL),
-        ]
-        seen_bots = set()
-        tasks: dict[asyncio.Task, str] = {}
-        for bot, retries, timeout, interval in configs:
-            if bot.lower() in seen_bots:
-                continue
-            seen_bots.add(bot.lower())
-            task = asyncio.create_task(
-                request_from_bot(bot, current_link, retries, timeout, interval)
-            )
-            tasks[task] = bot
+    async def try_bots(current_link: str) -> str | None:
+        """Bot 1 first (all retries); only if all fail, Bot 2 (all retries)."""
+        url = await request_from_bot(
+            bypass_bot,
+            current_link,
+            BYPASS_TIMEOUTS,
+        )
+        if url:
+            return url
 
-        pending = set(tasks)
-        try:
-            while pending:
-                done, pending = await asyncio.wait(
-                    pending, return_when=asyncio.FIRST_COMPLETED
-                )
-                for t in done:
-                    try:
-                        url = t.result()
-                    except Exception as exc:
-                        print(f"  ❌ @{tasks[t]} task error: {exc}")
-                        url = None
-                    if url:
-                        print(f"🏁 @{tasks[t]} ne sabse pehle result diya")
-                        return url
+        if FALLBACK_BYPASS_BOT.lower() == bypass_bot.lower():
             return None
-        finally:
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+
+        print(f"  ❌ @{bypass_bot} ke saare attempts khatam; @{FALLBACK_BYPASS_BOT} try karunga")
+        return await request_from_bot(
+            FALLBACK_BYPASS_BOT,
+            current_link,
+            FALLBACK_BYPASS_TIMEOUTS,
+            retry_interval=FALLBACK_BYPASS_INTERVAL,
+        )
 
     current_link = link
     for hop in range(1, BYPASS_MAX_HOPS + 1):
         print(f"🔄 Bypass hop #{hop}/{BYPASS_MAX_HOPS}")
-        url = await race_bots(current_link)
+        url = await try_bots(current_link)
 
         if url is None:
             print(f"  ❌ Dono bypass bots fail hue: {current_link}")
@@ -1430,8 +1407,8 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
                 )
                 refs["destination_msg_id"] = sent.id
                 print(f"✅ Destination post created (id: {sent.id})")
-                await forward_after_post_messages(refs)
                 await post_destination_notification(refs)
+                await forward_after_post_messages(refs)
             except Exception as exc:
                 print(f"❌ Destination post failed: {exc}")
             return
@@ -1546,10 +1523,6 @@ def cleanup_image(path: str):
 
 
 async def forward_after_post_messages(refs: dict):
-    if refs.get("after_post_sent", False):
-        return
-    refs["after_post_sent"] = True
-
     for index, message in enumerate(refs["after_post"], start=1):
         try:
             await safe_forward_messages(
@@ -1571,17 +1544,6 @@ async def bypass_and_collect(link: str, link_index: int, label: str):
     print(f"🔗 Link {link_index} ({label}) bypass shuru: {link}")
 
     try:
-        # Next link starts BYPASS_START_GAP seconds after the previous one
-        # started — no waiting for the previous bypass result.
-        global bypass_last_start
-        async with bypass_start_lock:
-            loop = asyncio.get_event_loop()
-            wait = BYPASS_START_GAP - (loop.time() - bypass_last_start)
-            if bypass_last_start and wait > 0:
-                print(f"⏱ Link {link_index}: {wait:.1f}s gap wait before sending")
-                await asyncio.sleep(wait)
-            bypass_last_start = loop.time()
-
         bypassed_url = await bypass_link(link)
 
         if not bypassed_url:
@@ -1715,7 +1677,6 @@ async def process_post(event):
             "staging_msg_id": None,
             "destination_msg_id": None,
             "notification_msg_id": None,
-            "after_post_sent": False,
             "source_caption": text,
             "base_caption": edited_text,
             "thumb_path": thumb_path,

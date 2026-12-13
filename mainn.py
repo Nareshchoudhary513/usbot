@@ -1430,6 +1430,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
                 )
                 refs["destination_msg_id"] = sent.id
                 print(f"✅ Destination post created (id: {sent.id})")
+                await forward_after_post_messages(refs)
                 await post_destination_notification(refs)
             except Exception as exc:
                 print(f"❌ Destination post failed: {exc}")
@@ -1545,6 +1546,10 @@ def cleanup_image(path: str):
 
 
 async def forward_after_post_messages(refs: dict):
+    if refs.get("after_post_sent", False):
+        return
+    refs["after_post_sent"] = True
+
     for index, message in enumerate(refs["after_post"], start=1):
         try:
             await safe_forward_messages(
@@ -1710,6 +1715,7 @@ async def process_post(event):
             "staging_msg_id": None,
             "destination_msg_id": None,
             "notification_msg_id": None,
+            "after_post_sent": False,
             "source_caption": text,
             "base_caption": edited_text,
             "thumb_path": thumb_path,
@@ -1738,8 +1744,6 @@ async def process_post(event):
                 for idx, (label, url) in enumerate(links, start=1)
             )
         )
-
-        await forward_after_post_messages(refs)
 
         print(f"\n{'═'*50}")
         print("✅ Saari links done!")

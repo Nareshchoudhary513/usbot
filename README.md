@@ -40,7 +40,7 @@ Link bypass first tries the configured `BYPASS_BOT` twice, waiting up to 60 seco
 
 Each object is one fixed route: its source always uses the destination, staging channel, and storage bot in that same object. To add or change a channel mapping, edit only `channels.json`; use integer Telegram IDs (not quoted strings) and the storage bot username with or without `@`. Repeated destination, staging, or storage values are allowed when intentionally shared. `channels.json` is ignored by Git so your real channel routes are not published. Copy `channels.example.json` as a starting template.
 
-Optionally add an `after_post` list to a route to forward existing Telegram messages to that route’s destination after all links finish (successful or failed). Each list item has a `from_channel` ID and `message_id`; list order is send order. Use the sticker message first and text message second when you want both:
+Optionally add an `after_post` list to a route to forward existing Telegram messages to that route’s destination immediately after the destination post is created by the first successfully processed link. These messages are not postponed until all links finish. Each list item has a `from_channel` ID and `message_id`; list order is send order. Use the sticker message first and text message second when you want both:
 
 ```json
 "after_post": [

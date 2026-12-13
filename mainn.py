@@ -4,6 +4,7 @@ import unicodedata
 import re
 import os
 import sys
+import uuid
 import html
 import urllib.parse
 import urllib.request
@@ -566,7 +567,6 @@ async def _handle_renamer_event(event):
         return
 
     text = event.message.text or ""
-    renamer_clearall_events[idx].set()
     if re.search(
         r"\bsuccess:\s*user\s+data\s+cleared\."
         r"|\bnotice:\s*no\s+user\s+data\s+found\s+to\s+clear\.",
@@ -574,6 +574,7 @@ async def _handle_renamer_event(event):
         re.IGNORECASE,
     ):
         print(f"✅ Renamer #{idx+1} confirmed /clearall")
+        renamer_clearall_events[idx].set()
     if re.search(r"thumbnail\s+saved\s+successfully", text, re.IGNORECASE):
         print(f"✅ Renamer #{idx+1} thumbnail saved")
         renamer_thumb_events[idx].set()
@@ -905,7 +906,7 @@ def _find_tg_link_in_text(text: str) -> str | None:
         return None
     for candidate in (text, urllib.parse.unquote(text)):
         candidate = html.unescape(candidate)
-        m = re.search(r'tg://resolve\?[^\s"\'<>\\]+', candidate)
+        m = re.search(r'tg://resolve\?[^\s"\'<>\\]*start=[^\s"\'<>\\]+', candidate)
         if m:
             return m.group(0)
         m = re.search(
@@ -1059,7 +1060,12 @@ async def collect_files_from_bot(tg_url: str) -> tuple[list, object] | tuple[Non
 # ══════════════════════════════════════════════
 async def _send_renamer_clearall_until_ack(renamer_idx: int, r_bot: str):
     clearall_ev = renamer_clearall_events[renamer_idx]
+    cycles = 0
     while True:
+        cycles += 1
+        if cycles > 3:
+            print(f"⚠️ Renamer #{renamer_idx+1} /clearall ack nahi mila (3 cycles) — aage badh raha hoon")
+            return
         clearall_ev.clear()
         await safe_send_message(r_bot, "/clearall")
         try:
@@ -1492,6 +1498,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
             cap_text, cap_ents = build_caption(
                 caption, bold_lines=True, quote_quality_lines=True
             )
+            print(f"🖼 Destination post image → {Path(refs['thumb_path']).name}")
             try:
                 sent = await safe_send_file(
                     refs["destination_channel"],
@@ -1550,7 +1557,9 @@ async def edit_image(msg) -> str | None:
     if not msg.media:
         return None
 
-    path          = await msg.download_media()
+    path          = await msg.download_media(
+        file=str(BASE_DIR / f"dl_{uuid.uuid4().hex}.jpg")
+    )
     img           = Image.open(path).convert("RGBA")
     width, height = img.size
 
@@ -1761,6 +1770,7 @@ async def process_post(event):
             print("Image nahi mili — skip")
             return
 
+        print(f"🖼 Post msg_id={msg.id} chat={event.chat_id} → image {Path(thumb_path).name}")
         edited_text = edit_caption(text)
 
         refs = {

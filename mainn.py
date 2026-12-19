@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import numpy as np
 from dotenv import load_dotenv
 from urllib.parse import urlparse, parse_qs
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, Button
 from telethon.errors import FloodWaitError, BotResponseTimeoutError
 from telethon.extensions import markdown as tg_markdown
 from telethon.sessions import StringSession
@@ -67,6 +67,7 @@ def _load_channel_routes(config_path: Path) -> dict[int, dict]:
         raise ValueError(f"{config_path} must contain at least one channel route")
 
     routes = {}
+    seen_names: set[str] = set()
     channel_fields = ("source_channel", "destination_channel", "staging_channel")
     for index, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
@@ -140,6 +141,21 @@ def _load_channel_routes(config_path: Path) -> dict[int, dict]:
                 {"from_channel": from_channel, "message_id": message_id}
             )
 
+        name = entry.get("name")
+        if name is not None:
+            if not isinstance(name, str) or not name.strip().lstrip("#@"):
+                raise ValueError(f"Channel route {index} name must be a non-empty string")
+            name = name.strip().lstrip("#@").lower()
+            if name in seen_names:
+                raise ValueError(f"Duplicate channel route name in route {index}: {name}")
+            seen_names.add(name)
+        route["name"] = name
+
+        is_test = entry.get("is_test", False)
+        if not isinstance(is_test, bool):
+            raise ValueError(f"Channel route {index} is_test must be true or false")
+        route["is_test"] = is_test
+
         source = route["source_channel"]
         if source in routes:
             raise ValueError(f"Duplicate source_channel in channel route {index}: {source}")
@@ -183,6 +199,45 @@ api_id = _env_int("API_ID")
 api_hash = _required_env("API_HASH")
 channel_routes = _load_channel_routes(BASE_DIR / "channels.json")
 source_channels = list(channel_routes)
+route_by_name = {r["name"]: r for r in channel_routes.values() if r.get("name")}
+
+# Test channel: caption mein destination tag likho, jaise
+#   #to movies     |     to: movies     |     >> movies
+DEST_TAG_PATTERN = re.compile(
+    r"^[ \t]*(?:#to\b[ \t]*[:=\-]?|to[ \t]*[:=]|dest(?:ination)?[ \t]*[:=]|>>)[ \t]*(\S+)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def resolve_route(chat_id: int, text: str):
+    """Returns (route, caption_text) or None if the post must be skipped."""
+    route = channel_routes.get(chat_id)
+    if route is None:
+        return None
+    if not route.get("is_test"):
+        return route, text
+
+    match = DEST_TAG_PATTERN.search(text)
+    if not match:
+        print("🧪 Test channel post — destination tag nahi mila, test route ka default destination use hoga")
+        return route, text
+
+    target_name = match.group(1).strip().lstrip("#@").lower()
+    target = route_by_name.get(target_name)
+    if target is None or target.get("is_test"):
+        print(
+            f"🧪 Test channel post skip — unknown destination '{target_name}'. "
+            f"Available names: {sorted(route_by_name)}"
+        )
+        return None
+
+    cleaned = (text[:match.start()] + text[match.end():])
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    print(f"🧪 Test channel post → destination route '{target_name}'")
+    return target, cleaned
+
+
+post_route: dict[tuple[int, int], tuple[dict, str]] = {}
 file_group = _env_int("FILE_GROUP")
 log_channel = _env_int("LOG_CHANNEL")
 
@@ -195,6 +250,14 @@ LOGO_WHITE_PATH = _configured_path("LOGO_WHITE_PATH", "logoblack.jpeg")
 LOGO_BLACK_PATH = _configured_path("LOGO_BLACK_PATH", "logowhite.jpeg")
 SESSION_PATH = _configured_path("SESSION_PATH", "session")
 TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "").strip()
+# ─── ASK BOT (test channel: buttons se destination poochna) ───
+ASK_BOT_TOKEN = os.getenv("ASK_BOT_TOKEN", "").strip()
+ASK_CHAT      = os.getenv("ASK_CHAT", "").strip()   # optional: question kahan bhejna hai (default: test channel)
+ASK_ALLOWED_IDS = {
+    int(x) for x in os.getenv("ASK_ALLOWED_IDS", "").replace(" ", "").split(",")
+    if x.lstrip("-").isdigit()
+}
+ASK_TIMEOUT   = 3600   # itni der mein button na dabe to post skip
 LOGO_SIZE_RATIO = 0.45
 LOGO_PADDING    = 20
 
@@ -250,7 +313,8 @@ renamer_available = asyncio.Condition()
 
 file_bot_lock    = asyncio.Lock()
 storage_bot_locks = {bot.lower(): asyncio.Lock() for bot in set(storage_bots)}
-post_semaphore   = asyncio.Semaphore(2)
+MAX_PARALLEL_POSTS = 6   # posts processed at the same time (renamers still limit the heavy part)
+post_semaphore   = asyncio.Semaphore(MAX_PARALLEL_POSTS)
 
 INTER_SEND_DELAY = 5
 
@@ -1353,6 +1417,383 @@ def build_caption(
 
 
 # ══════════════════════════════════════════════
+#  ASK BOT — test channel post par buttons se destination poochho
+# ══════════════════════════════════════════════
+bot_client = None                 # helper bot (sirf buttons ke liye)
+ask_allowed_ids: set[int] = set()
+ask_pending: dict[str, tuple[asyncio.Future, list[str]]] = {}
+
+
+async def ask_destination(chat_id: int, msg) -> str | None:
+    """Buttons bhejo, click ka wait karo. Returns route name, ya None (skip/timeout/error)."""
+    names = sorted(route_by_name)
+    if not names:
+        print("🧪 Koi named route nahi hai — ask nahi kar sakta")
+        return None
+
+    token = uuid.uuid4().hex[:8]
+    fut = asyncio.get_event_loop().create_future()
+    ask_pending[token] = (fut, names)
+
+    rows, row = [], []
+    for i, name in enumerate(names):
+        row.append(Button.inline(name, f"d:{token}:{i}".encode()))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([Button.inline("❌ Skip", f"d:{token}:x".encode())])
+
+    first_line = next((l.strip() for l in (msg.raw_text or "").splitlines() if l.strip()), "")[:80]
+    question_text = f"📤 Ye post kis channel mein daalni hai?\n\n{first_line}"
+    target = int(ASK_CHAT) if ASK_CHAT else chat_id
+
+    try:
+        question = await bot_client.send_message(
+            target,
+            question_text,
+            buttons=rows,
+            reply_to=msg.id if target == chat_id else None,
+        )
+    except Exception as exc:
+        ask_pending.pop(token, None)
+        print(f"❌ Ask bot question nahi bhej paya ({exc}) — post skip. "
+              "Bot ko test channel mein admin banao (ya ASK_CHAT check karo).")
+        return None
+
+    choice = None
+    try:
+        choice = await asyncio.wait_for(fut, timeout=ASK_TIMEOUT)
+    except asyncio.TimeoutError:
+        print(f"⏰ Destination choose nahi hua ({ASK_TIMEOUT}s) — post skip | id={msg.id}")
+    finally:
+        ask_pending.pop(token, None)
+
+    result_text = (
+        f"✅ Post → {choice}\n\n{first_line}" if choice
+        else f"⏭ Skip kar di gayi\n\n{first_line}"
+    )
+    try:
+        await bot_client.edit_message(question, result_text)
+    except Exception:
+        pass
+    return choice
+
+
+async def on_ask_callback(event):
+    data = (event.data or b"").decode(errors="ignore")
+    match = re.fullmatch(r"d:([0-9a-f]{8}):(\d+|x)", data)
+    if not match:
+        return
+    if event.sender_id not in ask_allowed_ids:
+        await event.answer("Tumhe allowed nahi hai", alert=True)
+        return
+
+    token, idx = match.groups()
+    entry = ask_pending.get(token)
+    if entry is None:
+        await event.answer("Ye sawaal expire ho gaya", alert=True)
+        return
+    fut, names = entry
+    if fut.done():
+        await event.answer("Pehle hi choose ho chuka hai")
+        return
+
+    if idx == "x":
+        fut.set_result(None)
+        await event.answer("Skip")
+        return
+    name = names[int(idx)]
+    fut.set_result(name)
+    await event.answer(f"✅ {name}")
+
+
+ask_number_pending: dict[int, list[dict]] = {}   # chat_id -> pending number questions
+
+
+async def ask_destination_by_number(chat_id: int, msg) -> str | None:
+    """Numbered list reply karo; user number likhe to wo channel chuno."""
+    names = sorted(route_by_name)
+    if not names:
+        print("🧪 Koi named route nahi hai — ask nahi kar sakta")
+        return None
+
+    first_line = next((l.strip() for l in (msg.raw_text or "").splitlines() if l.strip()), "")[:80]
+    listing = "\n".join(f"{i}. {name}" for i, name in enumerate(names, start=1))
+    question_text = (
+        "📤 Ye post kis channel mein daalni hai?\n\n"
+        f"{listing}\n0. Skip\n\n"
+        "Number bhejo (is message par reply karo ya seedha number likho)."
+    )
+    try:
+        question = await safe_send_message(chat_id, question_text, reply_to=msg.id)
+    except Exception as exc:
+        print(f"❌ Question bhej nahi paya ({exc}) — post skip")
+        return None
+
+    entry = {
+        "future": asyncio.get_event_loop().create_future(),
+        "names": names,
+        "question_id": question.id,
+    }
+    ask_number_pending.setdefault(chat_id, []).append(entry)
+
+    choice = None
+    try:
+        choice = await asyncio.wait_for(entry["future"], timeout=ASK_TIMEOUT)
+    except asyncio.TimeoutError:
+        print(f"⏰ Destination choose nahi hua ({ASK_TIMEOUT}s) — post skip | id={msg.id}")
+    finally:
+        try:
+            ask_number_pending.get(chat_id, []).remove(entry)
+        except ValueError:
+            pass
+
+    result_text = (
+        f"✅ Post → {choice}\n\n{first_line}" if choice
+        else f"⏭ Skip kar di gayi\n\n{first_line}"
+    )
+    try:
+        await client.edit_message(chat_id, question.id, result_text)
+    except Exception:
+        pass
+    return choice
+
+
+async def handle_ask_number(msg, chat_id: int):
+    """Test channel mein likha gaya number — pending sawaal ka jawab."""
+    if not (msg.out or msg.sender_id in ask_allowed_ids):
+        return
+    pending = [e for e in ask_number_pending.get(chat_id, []) if not e["future"].done()]
+    if not pending:
+        return
+
+    reply_to = getattr(msg, "reply_to_msg_id", None)
+    entry = next((e for e in pending if reply_to and e["question_id"] == reply_to), None)
+    if entry is None:
+        entry = pending[0]   # reply nahi kiya to sabse purana pending sawaal
+
+    number = int((msg.raw_text or "").strip())
+    names = entry["names"]
+    if number == 0:
+        entry["future"].set_result(None)
+    elif 1 <= number <= len(names):
+        entry["future"].set_result(names[number - 1])
+    else:
+        print(f"🧪 Galat number: {number}")
+        try:
+            await client.send_message(
+                chat_id, f"❌ Galat number. 0 se {len(names)} ke beech bhejo.", reply_to=msg.id
+            )
+        except Exception:
+            pass
+
+
+# ══════════════════════════════════════════════
+#  BATCH MODE — kisi channel ki ids ke beech ki saari posts ek-ek karke
+#
+#  Test channel mein likho:
+#     /batch ch2 120 150      (ch2 ki id 120 se 150 tak)
+#     /batch ch2 120          (sirf ek post)
+#     /batchstop              (batch rok do)
+# ══════════════════════════════════════════════
+BATCH_PATTERN = re.compile(r"/batch\s+(\S+)\s+(\d+)(?:\s+(\d+))?", re.IGNORECASE)
+batch_lock = asyncio.Lock()
+batch_stop_event = asyncio.Event()
+
+
+async def _batch_reply(chat_id: int, reply_to: int, text: str):
+    try:
+        return await safe_send_message(chat_id, text, reply_to=reply_to)
+    except Exception as exc:
+        print(f"⚠️ Batch reply nahi gaya: {exc}")
+        return None
+
+
+async def handle_batch_command(msg, chat_id: int):
+    if not (msg.out or msg.sender_id in ask_allowed_ids):
+        return
+    text = (msg.raw_text or "").strip()
+
+    if re.fullmatch(r"/batchstop", text, re.IGNORECASE):
+        batch_stop_event.set()
+        await _batch_reply(
+            chat_id, msg.id,
+            "⏹ Batch rok raha hoon (chal rahi post complete hone ke baad ruk jayega)",
+        )
+        return
+
+    match = BATCH_PATTERN.fullmatch(text)
+    if not match:
+        await _batch_reply(
+            chat_id, msg.id,
+            "❌ Format: /batch <channel_name> <from_id> <to_id>\n"
+            f"Names: {', '.join(sorted(route_by_name))}",
+        )
+        return
+
+    name = match.group(1).lstrip("#@").lower()
+    start = int(match.group(2))
+    end = int(match.group(3) or start)
+    if start > end:
+        start, end = end, start
+
+    route = route_by_name.get(name)
+    if route is None or route.get("is_test"):
+        await _batch_reply(
+            chat_id, msg.id,
+            f"❌ '{name}' naam ka channel nahi mila.\nNames: {', '.join(sorted(route_by_name))}",
+        )
+        return
+
+    asyncio.create_task(run_batch(chat_id, msg.id, route, name, start, end))
+
+
+async def run_batch(control_chat: int, command_id: int, route: dict, name: str, start: int, end: int):
+    if batch_lock.locked():
+        await _batch_reply(
+            control_chat, command_id,
+            f"⏳ Pehle ka batch chal raha hai — '{name}' {start}-{end} uske baad shuru hoga",
+        )
+
+    async with batch_lock:
+        batch_stop_event.clear()
+        source_chat = route["source_channel"]
+        try:
+            messages = [
+                m async for m in client.iter_messages(
+                    source_chat, min_id=start - 1, max_id=end + 1, reverse=True
+                )
+            ]
+        except Exception as exc:
+            await _batch_reply(control_chat, command_id, f"❌ Posts nahi mil payi: {exc}")
+            return
+
+        usable = [m for m in messages if m.photo and m.raw_text]
+        if not usable:
+            await _batch_reply(
+                control_chat, command_id,
+                f"❌ '{name}' mein {start}-{end} ke beech photo+text wali koi post nahi mili",
+            )
+            return
+
+        total = len(usable)
+        print(f"📦 Batch shuru | {name} | ids {start}-{end} | {total} posts")
+        status = await _batch_reply(
+            control_chat, command_id,
+            f"▶️ Batch shuru: {name} | ids {start}-{end}\n{total} posts ek-ek karke",
+        )
+
+        done = 0
+        stopped = False
+        for msg in usable:
+            if batch_stop_event.is_set():
+                stopped = True
+                break
+            try:
+                resolved = resolve_route(source_chat, msg.raw_text)
+                if resolved is None:
+                    continue
+                event = SimpleNamespace(chat_id=source_chat, message=msg)
+                post_route[(source_chat, msg.id)] = resolved
+                await order_register(source_chat, msg.id, resolved[0])
+                print(f"📦 Batch {name}: post id={msg.id} ({done + 1}/{total}) shuru")
+                await process_post_with_semaphore(event)
+            except Exception as exc:
+                print(f"❌ Batch post id={msg.id} fail: {exc}")
+            done += 1
+            if status is not None:
+                try:
+                    await client.edit_message(
+                        control_chat, status.id,
+                        f"📦 Batch {name}: {done}/{total} done (last id {msg.id})",
+                    )
+                except Exception:
+                    pass
+
+        end_text = (
+            f"⏹ Batch ruka: {name} — {done}/{total} done" if stopped
+            else f"✅ Batch complete: {name} — {done}/{total} posts"
+        )
+        print(end_text)
+        await _batch_reply(control_chat, command_id, end_text)
+
+
+async def ask_and_queue(event):
+    msg = event.message
+    chat_id = event.chat_id
+    try:
+        if bot_client is not None:
+            name = await ask_destination(chat_id, msg)
+        else:
+            name = await ask_destination_by_number(chat_id, msg)
+        if name is None:
+            print(f"📥 Post skipped | id={msg.id} | chat={chat_id} | destination choose nahi hua")
+            return
+        resolved = resolve_route(chat_id, f"{msg.raw_text}\n#to {name}")
+        if resolved is None:
+            print(f"📥 Post skipped | id={msg.id} | chat={chat_id} | route resolve nahi hua")
+            return
+        await _enqueue_post(event, resolved)
+    except Exception as exc:
+        print(f"❌ ask_and_queue error | id={msg.id}: {exc}")
+
+
+# ══════════════════════════════════════════════
+#  DESTINATION ORDER (same order as source channel)
+#
+#  Har post ko queue mein aate waqt ek sequence number milta hai.
+#  Destination post tabhi banti hai jab usi destination ki pehle
+#  wali saari posts ban chuki hon (ya fail/skip ho chuki hon).
+# ══════════════════════════════════════════════
+ORDER_WAIT_TIMEOUT = 3600   # safety: itni der baad order ka wait chhod do
+post_order_counter = 0
+order_pending: dict[int, set[int]] = {}      # destination_channel -> unresolved seqs
+post_seq: dict[tuple[int, int], int] = {}    # (source chat, msg id) -> seq
+order_cond = asyncio.Condition()
+
+
+async def order_register(chat_id: int, msg_id: int, route: dict | None):
+    global post_order_counter
+    if route is None:
+        return
+    async with order_cond:
+        post_order_counter += 1
+        post_seq[(chat_id, msg_id)] = post_order_counter
+        order_pending.setdefault(route["destination_channel"], set()).add(post_order_counter)
+
+
+async def order_resolve(destination_channel, seq):
+    if seq is None:
+        return
+    async with order_cond:
+        order_pending.get(destination_channel, set()).discard(seq)
+        order_cond.notify_all()
+
+
+async def order_wait_turn(destination_channel, seq):
+    if seq is None:
+        return
+
+    def my_turn() -> bool:
+        return not any(x < seq for x in order_pending.get(destination_channel, ()))
+
+    async def wait_turn():
+        async with order_cond:
+            await order_cond.wait_for(my_turn)
+
+    if my_turn():
+        return
+    print(f"⏳ Post #{seq} destination ke liye pehle wali posts ka wait kar rahi hai...")
+    try:
+        await asyncio.wait_for(wait_turn(), timeout=ORDER_WAIT_TIMEOUT)
+        print(f"▶️ Post #{seq} ki baari aa gayi")
+    except asyncio.TimeoutError:
+        print(f"⚠️ Post #{seq} order wait timeout ({ORDER_WAIT_TIMEOUT}s) — aage badh raha hoon")
+
+
+# ══════════════════════════════════════════════
 #  STAGING + DESTINATION UPDATES
 # ══════════════════════════════════════════════
 def _normalize_caption_spacing(caption: str) -> str:
@@ -1489,6 +1930,8 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
             if not short_link:
                 return
 
+            await order_wait_turn(refs["destination_channel"], refs.get("order_seq"))
+
             caption = _build_destination_caption(refs)
             cap_text, cap_ents = build_caption(
                 caption, bold_lines=True, quote_quality_lines=True
@@ -1505,6 +1948,7 @@ async def update_destination_link(refs: dict, link: str, short_link: str | None)
                 print(f"✅ Destination post created (id: {sent.id})")
                 await post_destination_notification(refs)
                 await forward_after_post_messages(refs)
+                await order_resolve(refs["destination_channel"], refs.get("order_seq"))
             except Exception as exc:
                 print(f"❌ Destination post failed: {exc}")
             return
@@ -1745,13 +2189,17 @@ async def process_link(
 #  PROCESS POST
 # ══════════════════════════════════════════════
 async def process_post(event):
+    order_seq = post_seq.pop((event.chat_id, event.message.id), None)
+    resolved = post_route.pop((event.chat_id, event.message.id), None)
+    if resolved is None:
+        resolved = resolve_route(event.chat_id, event.message.raw_text or "")
+    order_route = resolved[0] if resolved else None
     try:
         msg  = event.message
-        text = msg.raw_text or ""
-        route = channel_routes.get(event.chat_id)
-        if route is None:
+        if resolved is None:
             print(f"No channel routing configured for source {event.chat_id} — skip")
             return
+        route, text = resolved
 
         links = extract_links(text)
         print(f"\nLinks extracted: {links}")
@@ -1785,6 +2233,7 @@ async def process_post(event):
             "links": links,
             "link_results": {},
             "destination_lock": asyncio.Lock(),
+            "order_seq": order_seq,
         }
 
         await post_to_staging(thumb_path, edited_text, refs)
@@ -1817,6 +2266,10 @@ async def process_post(event):
 
     except Exception as e:
         print(f"process_post error: {e}")
+    finally:
+        # Post khatam / fail / skip — agli posts ko aage badhne do
+        if order_route is not None:
+            await order_resolve(order_route["destination_channel"], order_seq)
 
 
 # ══════════════════════════════════════════════
@@ -1837,7 +2290,7 @@ async def queue_worker():
         event = await post_queue.get()
         print(f"\n📋 Post uthaya | Queue size: {post_queue.qsize()}")
 
-        if len(active_tasks) >= 2:
+        if len(active_tasks) >= MAX_PARALLEL_POSTS:
             done, active_tasks = await asyncio.wait(
                 active_tasks,
                 return_when=asyncio.FIRST_COMPLETED,
@@ -1903,13 +2356,45 @@ async def queue_source_message(event):
         return
     processed.add(key)
 
+    source_route = channel_routes.get(chat_id)
+    if source_route is not None and source_route.get("is_test") and not msg.photo:
+        # test channel: number reply (destination choose karna) ya hamara apna sawaal
+        raw = (msg.raw_text or "").strip()
+        if re.fullmatch(r"\d{1,2}", raw):
+            await handle_ask_number(msg, chat_id)
+        elif raw.lower().startswith("/batch"):
+            await handle_batch_command(msg, chat_id)
+        return
+
     if not msg.photo or not msg.raw_text:
         print(
             f"📥 Post skipped | id={msg.id} | chat={chat_id} "
             f"| photo={bool(msg.photo)} | text={bool(msg.raw_text)}"
         )
         return
+    if (
+        source_route is not None
+        and source_route.get("is_test")
+        and route_by_name
+        and not DEST_TAG_PATTERN.search(msg.raw_text)
+    ):
+        print(f"🧪 Test channel post (id: {msg.id}) — destination poochh raha hoon")
+        asyncio.create_task(ask_and_queue(event))
+        return
+
+    resolved = resolve_route(chat_id, msg.raw_text)
+    if resolved is None:
+        print(f"📥 Post skipped | id={msg.id} | chat={chat_id} | route resolve nahi hua")
+        return
+    await _enqueue_post(event, resolved)
+
+
+async def _enqueue_post(event, resolved):
+    msg = event.message
+    chat_id = event.chat_id
+    post_route[(chat_id, msg.id)] = resolved
     print(f"📥 Naya post (id: {msg.id}) | Queue: {post_queue.qsize() + 1}")
+    await order_register(chat_id, msg.id, resolved[0])
     await post_queue.put(event)
 
 
@@ -1977,6 +2462,16 @@ async def main():
             )
         await client.start()
     print("Bot started!")
+    global bot_client
+    me = await client.get_me()
+    ask_allowed_ids.update({me.id} | ASK_ALLOWED_IDS)
+    if ASK_BOT_TOKEN:
+        bot_client = TelegramClient(StringSession(), api_id, api_hash)
+        await bot_client.start(bot_token=ASK_BOT_TOKEN)
+        bot_client.add_event_handler(on_ask_callback, events.CallbackQuery())
+        print(f"✅ Ask bot (buttons) ready (allowed ids: {sorted(ask_allowed_ids)})")
+    else:
+        print("✅ Test channel: number reply mode (no helper bot)")
     asyncio.create_task(queue_worker())
     await initialize_source_checkpoints()
     asyncio.create_task(poll_source_channels())

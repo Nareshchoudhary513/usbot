@@ -278,7 +278,7 @@ SKIP_LINE_MARKERS = ["simple video", "sample video", "how to download", "click h
 BYPASS_TIMEOUTS     = [60, 30]   # bot 1: attempt 1 = 60s, attempt 2 = 30s
 BYPASS_RETRY_WAIT  = 5
 BYPASS_MAX_HOPS    = 3
-FALLBACK_BYPASS_BOT = "BlazeBypassBot"
+FALLBACK_BYPASS_BOT = (os.getenv("FALLBACK_BYPASS_BOT", "BlazeBypassBot").strip().lstrip("@") or "BlazeBypassBot")
 FALLBACK_BYPASS_TIMEOUTS = [30, 15]   # bot 2: attempt 1 = 30s, attempt 2 = 15s
 FALLBACK_BYPASS_INTERVAL = 30
 
@@ -1591,7 +1591,7 @@ async def handle_ask_number(msg, chat_id: int):
 
 
 # ══════════════════════════════════════════════
-#  BATCH MODE — kisi channel ki ids ke beech ki saari posts ek-ek karke
+#  BATCH MODE — kisi channel ki ids ke beech ki saari posts (normal posts ki tarah parallel)
 #
 #  Test channel mein likho:
 #     /batch ch2 120 150      (ch2 ki id 120 se 150 tak)
@@ -1682,39 +1682,48 @@ async def run_batch(control_chat: int, command_id: int, route: dict, name: str, 
         print(f"📦 Batch shuru | {name} | ids {start}-{end} | {total} posts")
         status = await _batch_reply(
             control_chat, command_id,
-            f"▶️ Batch shuru: {name} | ids {start}-{end}\n{total} posts ek-ek karke",
+            f"▶️ Batch shuru: {name} | ids {start}-{end}\n"
+            f"{total} posts (normal posts ki tarah parallel, max {MAX_PARALLEL_POSTS})",
         )
 
-        done = 0
-        stopped = False
-        for msg in usable:
-            if batch_stop_event.is_set():
-                stopped = True
-                break
-            try:
-                resolved = resolve_route(source_chat, msg.raw_text)
-                if resolved is None:
-                    continue
-                event = SimpleNamespace(chat_id=source_chat, message=msg)
-                post_route[(source_chat, msg.id)] = resolved
-                await order_register(source_chat, msg.id, resolved[0])
-                print(f"📦 Batch {name}: post id={msg.id} ({done + 1}/{total}) shuru")
-                await process_post_with_semaphore(event)
-            except Exception as exc:
-                print(f"❌ Batch post id={msg.id} fail: {exc}")
-            done += 1
-            if status is not None:
-                try:
-                    await client.edit_message(
-                        control_chat, status.id,
-                        f"📦 Batch {name}: {done}/{total} done (last id {msg.id})",
-                    )
-                except Exception:
-                    pass
+        counters = {"done": 0, "skipped": 0}
+        status_lock = asyncio.Lock()
 
+        async def run_one(msg):
+            async with post_semaphore:
+                if batch_stop_event.is_set():
+                    counters["skipped"] += 1
+                    return
+                try:
+                    resolved = resolve_route(source_chat, msg.raw_text)
+                    if resolved is None:
+                        counters["skipped"] += 1
+                        return
+                    event = SimpleNamespace(chat_id=source_chat, message=msg)
+                    post_route[(source_chat, msg.id)] = resolved
+                    # semaphore FIFO hai, isliye order id ke hisaab se hi register hota hai
+                    await order_register(source_chat, msg.id, resolved[0])
+                    print(f"📦 Batch {name}: post id={msg.id} shuru")
+                    await process_post(event)
+                except Exception as exc:
+                    print(f"❌ Batch post id={msg.id} fail: {exc}")
+            counters["done"] += 1
+            if status is not None:
+                async with status_lock:
+                    try:
+                        await client.edit_message(
+                            control_chat, status.id,
+                            f"📦 Batch {name}: {counters['done']}/{total} done (last id {msg.id})",
+                        )
+                    except Exception:
+                        pass
+
+        await asyncio.gather(*(run_one(m) for m in usable))
+
+        stopped = batch_stop_event.is_set() and counters["skipped"] > 0
         end_text = (
-            f"⏹ Batch ruka: {name} — {done}/{total} done" if stopped
-            else f"✅ Batch complete: {name} — {done}/{total} posts"
+            f"⏹ Batch ruka: {name} — {counters['done']}/{total} done" if stopped
+            else f"✅ Batch complete: {name} — {counters['done']}/{total} posts"
         )
         print(end_text)
         await _batch_reply(control_chat, command_id, end_text)
